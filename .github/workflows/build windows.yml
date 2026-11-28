@@ -30,7 +30,6 @@ jobs:
     env:
       LLVM_VERSION: "23.1.6"
       VCPKG_DISABLE_METRICS: "1"
-      VCPKG_FORCE_SYSTEM_BINARIES: "1"
       VCPKG_BINARY_SOURCES: "clear"
       RUSTFLAGS: "-C target-cpu=x86-64-v3"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
@@ -172,7 +171,6 @@ jobs:
           $env:PATH = "$ninjaRoot;$env:PATH"
           "$ninjaRoot" | Add-Content $env:GITHUB_PATH
           "NINJA_EXE=$ninjaExe" | Add-Content $env:GITHUB_ENV
-          "VCPKG_FORCE_SYSTEM_BINARIES=1" | Add-Content $env:GITHUB_ENV
 
           $nv = (& $ninjaExe --version | Out-String).Trim()
           if ($LASTEXITCODE -ne 0 -or $nv -ne $ninjaVersion) {
@@ -183,7 +181,7 @@ jobs:
           git --version
           if ($LASTEXITCODE -ne 0) { throw "Git verification failed" }
           Write-Host "Pinned Ninja: $ninjaExe ($nv)"
-          Write-Host "vcpkg will use system binaries; it must not download its own Ninja/CMake."
+          Write-Host "Top-level Ladybird build uses pinned Ninja; vcpkg may acquire its own Ninja."
 
       - name: Verify toolchain
         run: |
@@ -446,6 +444,9 @@ jobs:
           if (Test-Path $cache) { Remove-Item $cache -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $cache | Out-Null
 
+          # Do not force vcpkg into system-binary-only mode. Its compiler
+          # detection port must be able to acquire the Ninja tool it needs.
+          Remove-Item Env:VCPKG_FORCE_SYSTEM_BINARIES -ErrorAction SilentlyContinue
           $clang = $env:LLVM_CLANG_CL
           $lld = $env:LLVM_LLD_LINK
           $ninjaExe = $env:NINJA_EXE
@@ -707,7 +708,7 @@ jobs:
           vcpkg target triplet: x64-windows-v3
           vcpkg host triplet: x64-windows
           vcpkg binary cache: disabled (fresh source builds requested)
-          Ninja: 1.13.2 (system binary; VCPKG_FORCE_SYSTEM_BINARIES=1)
+          Ninja: 1.13.2 pinned for top-level Ladybird CMake build; vcpkg-managed Ninja acquisition enabled
           Ladybird ref: $env:LADYBIRD_REF
           Ladybird commit: $env:LADYBIRD_SHA
           vcpkg baseline: $env:VCPKG_BASELINE
