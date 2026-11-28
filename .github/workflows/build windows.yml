@@ -98,8 +98,8 @@ jobs:
             throw "LLVM installer is missing or unexpectedly small"
           }
 
-          $args = @("/i", "`"$installer`"", "/qn", "/norestart", "/L*v", "`"$log`"")
-          $p = Start-Process msiexec.exe -ArgumentList $args -Wait -PassThru
+          $msiArgs = @("/i", "`"$installer`"", "/qn", "/norestart", "/L*v", "`"$log`"")
+          $p = Start-Process msiexec.exe -ArgumentList $msiArgs -Wait -PassThru
           if ($p.ExitCode -notin @(0,3010)) {
             if (Test-Path $log) { Get-Content $log -Tail 150 }
             throw "LLVM installation failed: $($p.ExitCode)"
@@ -308,8 +308,17 @@ jobs:
           if ($content -match "Applied dav1d MSVC stdatomic compatibility patch") {
             throw "dav1d overlay unexpectedly already patched"
           }
-          $anchor = [regex]::Match($content,'(?s)(vcpkg_from_git\([\s\S]*?HEAD_REF\s+[^\r\n]+\s*\))')
-          if (!$anchor.Success) { throw "Cannot identify dav1d source checkout block" }
+
+          # vcpkg baselines may use either vcpkg_from_git() or
+          # vcpkg_from_github(). Match both forms and insert the patch
+          # immediately after the source checkout call has set SOURCE_PATH.
+          $anchorPattern = '(?is)(vcpkg_from_(?:git|github)\s*\([\s\S]*?\bHEAD_REF\s+[^\r\n]+\s*\))'
+          $anchor = [regex]::Match($content,$anchorPattern)
+          if (!$anchor.Success) {
+            Write-Host "===== dav1d portfile.cmake ====="
+            Get-Content $portfile
+            throw "Cannot identify dav1d source checkout block (git/github)"
+          }
 
           $patch = @'
 
@@ -329,17 +338,32 @@ jobs:
                   if (_dav1d_new_pos EQUAL -1)
                       message(FATAL_ERROR "Unrecognized dav1d stdatomic.h structure")
                   endif()
+                  message(STATUS "dav1d stdatomic compatibility patch already present")
               endif()
           else()
               message(FATAL_ERROR "dav1d stdatomic.h not found after checkout")
           endif()
           '@
 
-          $content = $content.Insert($anchor.Index + $anchor.Length,"`n$patch`n")
+          $insertAt = $anchor.Index + $anchor.Length
+          $content = $content.Insert($insertAt,"`r`n$patch`r`n")
           [IO.File]::WriteAllText($portfile,$content,[Text.UTF8Encoding]::new($false))
-          if ((Get-Content $portfile -Raw) -notmatch "Applied dav1d MSVC stdatomic compatibility patch") {
+
+          $patched = Get-Content $portfile -Raw
+          if ($patched -notmatch '(?is)vcpkg_from_(?:git|github)\s*\(') {
+            throw "dav1d source checkout call was lost during patch insertion"
+          }
+          if ($patched -notmatch 'Applied dav1d MSVC stdatomic compatibility patch') {
             throw "dav1d overlay patch insertion failed"
           }
+          if ($patched.IndexOf('Applied dav1d MSVC stdatomic compatibility patch') -lt $insertAt) {
+            throw "dav1d compatibility patch was not inserted after the source checkout block"
+          }
+
+          Write-Host "dav1d overlay created successfully."
+          Write-Host "Matched source checkout function: $($anchor.Value.Split('(')[0])"
+          Write-Host "Matched source checkout block:"
+          Write-Host $anchor.Value
           "VCPKG_OVERLAY_PORTS=$overlayRoot" | Add-Content $env:GITHUB_ENV
 
       - name: Create v3 triplet and clang-cl chainload toolchain
