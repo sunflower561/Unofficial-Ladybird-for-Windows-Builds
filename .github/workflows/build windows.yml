@@ -361,7 +361,8 @@ jobs:
           }
 
           Write-Host "dav1d overlay created successfully."
-          Write-Host "Matched source checkout function: $($anchor.Value.Split('(')[0])"
+          $checkoutFunction = ($anchor.Value -split '\(')[0]
+          Write-Host "Matched source checkout function: $checkoutFunction"
           Write-Host "Matched source checkout block:"
           Write-Host $anchor.Value
           "VCPKG_OVERLAY_PORTS=$overlayRoot" | Add-Content $env:GITHUB_ENV
