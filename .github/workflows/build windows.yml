@@ -30,6 +30,7 @@ jobs:
     env:
       LLVM_VERSION: "23.1.6"
       VCPKG_DISABLE_METRICS: "1"
+      VCPKG_FORCE_SYSTEM_BINARIES: "1"
       VCPKG_BINARY_SOURCES: "clear"
       RUSTFLAGS: "-C target-cpu=x86-64-v3"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
@@ -148,19 +149,41 @@ jobs:
 
           Write-Host ("LLVM {0}: {1}" -f $version, $clang)
 
-      # Chocolatey is intentionally retained.
+      # Chocolatey remains the package manager for the standard build tools.
+      # Ninja is then pinned to the exact vcpkg minimum to avoid vcpkg's
+      # automatic tool download/extraction path seen failing in Run #36.
       - name: Install remaining build tools
         run: |
           $ErrorActionPreference = "Stop"
           choco install ninja cmake git 7zip -y
           if ($LASTEXITCODE -ne 0) { throw "Chocolatey installation failed" }
 
+          $ninjaVersion = "1.13.2"
+          $ninjaRoot = Join-Path $env:RUNNER_TEMP "ninja-$ninjaVersion"
+          $ninjaZip = Join-Path $env:RUNNER_TEMP "ninja-$ninjaVersion-win.zip"
+          if (Test-Path $ninjaRoot) { Remove-Item $ninjaRoot -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $ninjaRoot | Out-Null
+          $ninjaUrl = "https://github.com/ninja-build/ninja/releases/download/v$ninjaVersion/ninja-win.zip"
+          Invoke-WebRequest -Uri $ninjaUrl -OutFile $ninjaZip
+          Expand-Archive -Path $ninjaZip -DestinationPath $ninjaRoot -Force
+          $ninjaExe = Join-Path $ninjaRoot "ninja.exe"
+          if (!(Test-Path $ninjaExe)) { throw "Pinned Ninja executable was not extracted" }
+
+          $env:PATH = "$ninjaRoot;$env:PATH"
+          "$ninjaRoot" | Add-Content $env:GITHUB_PATH
+          "NINJA_EXE=$ninjaExe" | Add-Content $env:GITHUB_ENV
+          "VCPKG_FORCE_SYSTEM_BINARIES=1" | Add-Content $env:GITHUB_ENV
+
+          $nv = (& $ninjaExe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $nv -ne $ninjaVersion) {
+            throw "Pinned Ninja version check failed: '$nv' (expected $ninjaVersion)"
+          }
           cmake --version
           if ($LASTEXITCODE -ne 0) { throw "CMake verification failed" }
-          ninja --version
-          if ($LASTEXITCODE -ne 0) { throw "Ninja verification failed" }
           git --version
           if ($LASTEXITCODE -ne 0) { throw "Git verification failed" }
+          Write-Host "Pinned Ninja: $ninjaExe ($nv)"
+          Write-Host "vcpkg will use system binaries; it must not download its own Ninja/CMake."
 
       - name: Verify toolchain
         run: |
@@ -425,6 +448,12 @@ jobs:
 
           $clang = $env:LLVM_CLANG_CL
           $lld = $env:LLVM_LLD_LINK
+          $ninjaExe = $env:NINJA_EXE
+          if (!(Test-Path $ninjaExe)) { throw "Pinned Ninja executable missing: $ninjaExe" }
+          $ninjaVersion = (& $ninjaExe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $ninjaVersion -ne "1.13.2") {
+            throw "Unexpected Ninja version before CMake: $ninjaVersion"
+          }
 
           cmake -S ladybird -B $build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
@@ -434,7 +463,7 @@ jobs:
             "-DCMAKE_C_COMPILER=$clang" `
             "-DCMAKE_CXX_COMPILER=$clang" `
             "-DCMAKE_LINKER=$lld" `
-            "-DCMAKE_MAKE_PROGRAM=ninja" `
+            "-DCMAKE_MAKE_PROGRAM=$ninjaExe" `
             -DCMAKE_C_FLAGS="/clang:-march=x86-64-v3" `
             -DCMAKE_CXX_FLAGS="/clang:-march=x86-64-v3" `
             "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" `
@@ -449,13 +478,33 @@ jobs:
 
           if ($LASTEXITCODE -ne 0) {
             foreach ($log in @(
+              "$env:VCPKG_ROOT\buildtrees\detect_compiler\stdout-x64-windows-v3.log",
+              "$env:VCPKG_ROOT\buildtrees\detect_compiler\config-x64-windows-v3-out.log",
+              "$env:VCPKG_ROOT\buildtrees\detect_compiler\config-x64-windows-v3-err.log",
+              "$env:VCPKG_ROOT\buildtrees\detect_compiler\config-x64-windows-v3-rel-out.log",
+              "$env:VCPKG_ROOT\buildtrees\detect_compiler\config-x64-windows-v3-rel-err.log",
               "$env:VCPKG_ROOT\buildtrees\dav1d\package-x64-windows-v3-rel-out.log",
               "$env:VCPKG_ROOT\buildtrees\dav1d\meson-x64-windows-v3-rel-out.log",
               "$env:BUILD_ROOT\ladybird\Build\release\vcpkg-manifest-install.log"
             )) {
-              if (Test-Path $log) { Write-Host "===== $log ====="; Get-Content $log -Tail 160 }
+              if (Test-Path $log) {
+                Write-Host "===== $log ====="
+                Get-Content $log -Tail 240
+              }
             }
-            throw "CMake configure or vcpkg dependency build failed"
+            $detectDir = Join-Path $env:VCPKG_ROOT "buildtrees\detect_compiler"
+            if (Test-Path $detectDir) {
+              Get-ChildItem $detectDir -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Name -match 'config-.*(out|err)\.log|stdout-.*\.log|stderr-.*\.log' } |
+                ForEach-Object {
+                  Write-Host "===== $($_.FullName) ====="
+                  Get-Content $_.FullName -Tail 240
+                }
+            }
+            Write-Host "===== tool versions at failure ====="
+            if ($env:NINJA_EXE -and (Test-Path $env:NINJA_EXE)) { & $env:NINJA_EXE --version }
+            cmake --version
+            throw "CMake configure or vcpkg dependency build failed; see compiler-detection logs above"
           }
 
           $cacheText = Get-Content (Join-Path $build "CMakeCache.txt") -Raw
@@ -658,6 +707,7 @@ jobs:
           vcpkg target triplet: x64-windows-v3
           vcpkg host triplet: x64-windows
           vcpkg binary cache: disabled (fresh source builds requested)
+          Ninja: 1.13.2 (system binary; VCPKG_FORCE_SYSTEM_BINARIES=1)
           Ladybird ref: $env:LADYBIRD_REF
           Ladybird commit: $env:LADYBIRD_SHA
           vcpkg baseline: $env:VCPKG_BASELINE
