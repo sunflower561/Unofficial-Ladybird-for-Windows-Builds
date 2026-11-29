@@ -47,9 +47,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      # Robocopy exit codes 0-7 are successful.
-      # Reset LASTEXITCODE after checking it, otherwise pwsh may
-      # return Robocopy's normal exit code 1 to GitHub Actions.
       - name: Create short build directory and clean binary cache
         run: |
           $ErrorActionPreference = "Stop"
@@ -70,7 +67,6 @@ jobs:
             throw "Robocopy failed: $robocopyExitCode"
           }
 
-          # Robocopy 1-7 means success, not a workflow failure.
           $global:LASTEXITCODE = 0
 
           $tmp = Join-Path $root "tmp"
@@ -93,6 +89,139 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+
+      # Explicitly locate NMAKE and persist its directory for
+      # every following GitHub Actions step and vcpkg subprocess.
+      - name: Locate and register MSVC NMAKE
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          Write-Host "===== MSVC environment ====="
+          Write-Host "VSINSTALLDIR: $env:VSINSTALLDIR"
+          Write-Host "VCINSTALLDIR: $env:VCINSTALLDIR"
+          Write-Host "VCToolsInstallDir: $env:VCToolsInstallDir"
+          Write-Host "VCToolsVersion: $env:VCToolsVersion"
+
+          $toolRoot = $env:VCToolsInstallDir
+
+          if ([string]::IsNullOrWhiteSpace($toolRoot)) {
+            throw "VCToolsInstallDir is not configured by MSVC setup"
+          }
+
+          $toolRoot = $toolRoot.TrimEnd('\')
+
+          if (!(Test-Path $toolRoot -PathType Container)) {
+            throw "MSVC toolset directory does not exist: $toolRoot"
+          }
+
+          # Standard x64-hosted MSVC NMAKE locations.
+          $candidates = @(
+            (Join-Path $toolRoot "bin\HostX64\x64\nmake.exe"),
+            (Join-Path $toolRoot "bin\HostX86\x64\nmake.exe"),
+            (Join-Path $toolRoot "bin\HostX64\x86\nmake.exe"),
+            (Join-Path $toolRoot "bin\HostX86\x86\nmake.exe")
+          )
+
+          $nmake = $null
+
+          foreach ($candidate in $candidates) {
+            Write-Host "Checking: $candidate"
+
+            if (Test-Path $candidate -PathType Leaf) {
+              $nmake = (Resolve-Path $candidate).Path
+              break
+            }
+          }
+
+          # Fallback search within the selected MSVC toolset.
+          if (!$nmake) {
+            Write-Host "Searching complete MSVC toolset for nmake.exe..."
+
+            $binRoot = Join-Path $toolRoot "bin"
+
+            if (Test-Path $binRoot) {
+              $found = Get-ChildItem $binRoot `
+                -Filter "nmake.exe" `
+                -File `
+                -Recurse `
+                -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+
+              if ($found) {
+                $nmake = $found.FullName
+              }
+            }
+          }
+
+          # Last fallback: locate Visual Studio using vswhere.
+          if (!$nmake -and $env:ProgramFiles) {
+            $vswhere = Join-Path $env:ProgramFiles `
+              "Microsoft Visual Studio\Installer\vswhere.exe"
+
+            if (Test-Path $vswhere) {
+              $vsPath = & $vswhere -latest -products "*" -property installationPath
+
+              if ($LASTEXITCODE -eq 0 -and $vsPath) {
+                $vsPath = ($vsPath | Select-Object -First 1).Trim()
+
+                $vcToolsRoot = Join-Path $vsPath "VC\Tools\MSVC"
+
+                if (Test-Path $vcToolsRoot) {
+                  $toolsets = Get-ChildItem $vcToolsRoot -Directory |
+                    Sort-Object Name -Descending
+
+                  foreach ($toolset in $toolsets) {
+                    $candidate = Join-Path $toolset.FullName `
+                      "bin\HostX64\x64\nmake.exe"
+
+                    if (Test-Path $candidate -PathType Leaf) {
+                      $nmake = (Resolve-Path $candidate).Path
+                      break
+                    }
+                  }
+                }
+              }
+            }
+          }
+
+          if (!$nmake) {
+            throw "NMAKE executable was not found. Check the Visual Studio C++ build tools installation."
+          }
+
+          $nmakeDir = Split-Path $nmake -Parent
+
+          if (!(Test-Path $nmake -PathType Leaf)) {
+            throw "Resolved NMAKE executable does not exist: $nmake"
+          }
+
+          # Add NMAKE directory to the current step.
+          $env:PATH = "$nmakeDir;$env:PATH"
+
+          # Persist PATH and absolute executable path for later steps.
+          "$nmakeDir" | Add-Content $env:GITHUB_PATH
+          "NMAKE_EXE=$nmake" | Add-Content $env:GITHUB_ENV
+          "NMAKE_DIR=$nmakeDir" | Add-Content $env:GITHUB_ENV
+
+          # Verify executable directly.
+          & $nmake /?
+
+          if ($LASTEXITCODE -notin @(0,1,2)) {
+            throw "NMAKE executable could not be started. Exit code: $LASTEXITCODE"
+          }
+
+          # Verify command discovery.
+          $resolved = Get-Command nmake.exe -ErrorAction SilentlyContinue
+
+          if (!$resolved) {
+            throw "NMAKE is not available through PATH"
+          }
+
+          Write-Host "===== NMAKE registration successful ====="
+          Write-Host "NMAKE executable: $nmake"
+          Write-Host "NMAKE directory: $nmakeDir"
+          Write-Host "PATH command: $($resolved.Source)"
+
+          $global:LASTEXITCODE = 0
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -194,7 +323,7 @@ jobs:
 
           Write-Host "LLVM $version installed: $clang"
 
-      # 保留 Chocolatey，不替换为 Scoop。
+      # Keep Chocolatey. Do not replace it with Scoop.
       - name: Install remaining build tools
         run: |
           $ErrorActionPreference = "Stop"
@@ -270,6 +399,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "MSVC environment unavailable"
           }
+
+          if (!$env:NMAKE_EXE -or !(Test-Path $env:NMAKE_EXE)) {
+            throw "NMAKE_EXE was not persisted from MSVC setup"
+          }
+
+          $env:PATH = "$env:NMAKE_DIR;$env:PATH"
+
+          $nmakeCommand = Get-Command nmake.exe -ErrorAction SilentlyContinue
+
+          if (!$nmakeCommand) {
+            throw "NMAKE is not available in toolchain verification step"
+          }
+
+          Write-Host "NMAKE: $($nmakeCommand.Source)"
 
           rustc -vV
           cargo --version
@@ -876,6 +1019,21 @@ jobs:
       - name: Configure Ladybird and build all target dependencies
         run: |
           $ErrorActionPreference = "Stop"
+
+          # NMAKE must be available to vcpkg and all child build processes.
+          if (!$env:NMAKE_EXE -or !(Test-Path $env:NMAKE_EXE -PathType Leaf)) {
+            throw "NMAKE_EXE is missing or invalid"
+          }
+
+          $env:PATH = "$env:NMAKE_DIR;$env:PATH"
+
+          $nmakeCommand = Get-Command nmake.exe -ErrorAction SilentlyContinue
+
+          if (!$nmakeCommand) {
+            throw "NMAKE is not available to vcpkg"
+          }
+
+          Write-Host "NMAKE available to vcpkg: $($nmakeCommand.Source)"
 
           Set-Location $env:BUILD_ROOT
 
