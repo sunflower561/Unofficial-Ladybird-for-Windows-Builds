@@ -547,6 +547,7 @@ jobs:
             throw "NMAKE executable missing"
           }
 
+          # Locate Windows SDK resource compiler.
           $rc = $null
 
           $rcCandidates = @(
@@ -554,8 +555,8 @@ jobs:
           )
 
           foreach ($candidate in $rcCandidates) {
-            if (Test-Path $candidate) {
-              $rc = $candidate
+            if (Test-Path $candidate -PathType Leaf) {
+              $rc = (Resolve-Path $candidate).Path
               break
             }
           }
@@ -568,7 +569,9 @@ jobs:
                 Sort-Object Name -Descending |
                 ForEach-Object {
                   $p = Join-Path $_.FullName "x64\rc.exe"
-                  if (Test-Path $p) { Get-Item $p }
+                  if (Test-Path $p -PathType Leaf) {
+                    Get-Item $p
+                  }
                 } |
                 Select-Object -First 1
 
@@ -578,10 +581,45 @@ jobs:
             }
           }
 
-          if (!$rc) {
+          if (!$rc -or !(Test-Path $rc -PathType Leaf)) {
             throw "Windows SDK rc.exe not found"
           }
 
+          # Critical fix: expose rc.exe to NMAKE and all child processes.
+          $rcDir = Split-Path $rc -Parent
+
+          $env:RC = $rc
+          $env:WINDOWS_RC = $rc
+          $env:PATH = "$rcDir;$env:PATH"
+
+          $rcDir | Add-Content $env:GITHUB_PATH
+
+          @(
+            "RC=$rc"
+            "WINDOWS_RC=$rc"
+            "RC_DIR=$rcDir"
+          ) | Add-Content $env:GITHUB_ENV
+
+          Write-Host "========================================"
+          Write-Host "Windows SDK resource compiler"
+          Write-Host "RC=$env:RC"
+          Write-Host "RC_DIR=$rcDir"
+          Write-Host "========================================"
+
+          # Verify both absolute path and PATH command resolution.
+          if (!(Test-Path $env:RC -PathType Leaf)) {
+            throw "RC executable does not exist: $env:RC"
+          }
+
+          $resolvedRC = Get-Command rc.exe -ErrorAction SilentlyContinue
+
+          if (!$resolvedRC) {
+            throw "rc.exe cannot be resolved through PATH"
+          }
+
+          Write-Host "Resolved rc.exe: $($resolvedRC.Source)"
+
+          # Verify Windows SDK include directories.
           $sdkDir = "C:\Program Files (x86)\Windows Kits\10"
 
           $latest = Get-ChildItem "$sdkDir\Include" -Directory |
@@ -595,8 +633,12 @@ jobs:
           $sdkRoot = Join-Path "$sdkDir\Include" $latest.Name
 
           $sdkIncludes = @("um","shared","ucrt","winrt","cppwinrt") |
-            ForEach-Object { Join-Path $sdkRoot $_ } |
-            Where-Object { Test-Path $_ }
+            ForEach-Object {
+              Join-Path $sdkRoot $_
+            } |
+            Where-Object {
+              Test-Path $_
+            }
 
           $includeEntries = @()
 
@@ -612,11 +654,16 @@ jobs:
 
           $includeEntries = @(
             $includeEntries |
-            Where-Object { $_ -and (Test-Path $_) } |
+            Where-Object {
+              $_ -and (Test-Path $_)
+            } |
             Select-Object -Unique
           )
 
           $env:INCLUDE = $includeEntries -join ";"
+
+          Write-Host "Windows SDK version: $($latest.Name)"
+          Write-Host "Windows SDK INCLUDE configured."
 
           $clangCmake = $clang -replace '\\','/'
           $lldCmake = $lld -replace '\\','/'
@@ -633,7 +680,7 @@ jobs:
           set(VCPKG_CXX_FLAGS "/clang:-march=x86-64-v3")
           set(VCPKG_C_FLAGS_RELEASE "/clang:-march=x86-64-v3")
           set(VCPKG_CXX_FLAGS_RELEASE "/clang:-march=x86-64-v3")
-          set(VCPKG_ENV_PASSTHROUGH CC CXX CFLAGS CXXFLAGS RUSTFLAGS RC INCLUDE NMAKE_EXE)
+          set(VCPKG_ENV_PASSTHROUGH CC CXX CFLAGS CXXFLAGS RUSTFLAGS RC WINDOWS_RC RC_DIR INCLUDE NMAKE_EXE)
           '@
 
           Set-Content (Join-Path $triplets "x64-windows-v3.cmake") $triplet -Encoding utf8
@@ -671,10 +718,44 @@ jobs:
           Set-Content $toolchainPath $toolchain -Encoding utf8
 
           @(
-            "WINDOWS_RC=$rc"
             "VCPKG_OVERLAY_TRIPLETS=$triplets"
             "VCPKG_OVERLAY_PORTS="
           ) | Add-Content $env:GITHUB_ENV
+
+      - name: Verify resource compiler environment
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:RC)) {
+            throw "RC environment variable is missing"
+          }
+
+          if (!(Test-Path $env:RC -PathType Leaf)) {
+            throw "RC executable missing: $env:RC"
+          }
+
+          $rcDir = Split-Path $env:RC -Parent
+
+          if ($env:PATH -notlike "*$rcDir*") {
+            $env:PATH = "$rcDir;$env:PATH"
+          }
+
+          $resolved = Get-Command rc.exe -ErrorAction SilentlyContinue
+
+          if (!$resolved) {
+            throw "rc.exe is not available in PATH"
+          }
+
+          Write-Host "RC=$env:RC"
+          Write-Host "Resolved RC=$($resolved.Source)"
+
+          & $env:RC /?
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows SDK resource compiler test failed"
+          }
+
+          Write-Host "RC verification successful."
 
       - name: Configure Ladybird and build dependencies
         run: |
@@ -684,9 +765,36 @@ jobs:
             throw "NMAKE_EXE missing"
           }
 
-          $env:PATH = "$env:NMAKE_DIR;$env:PATH"
+          if (!(Test-Path $env:RC)) {
+            throw "RC executable missing"
+          }
+
+          if (!(Test-Path $env:WINDOWS_RC)) {
+            throw "WINDOWS_RC missing"
+          }
+
+          if (!(Test-Path $env:LLVM_CLANG_CL)) {
+            throw "LLVM_CLANG_CL missing"
+          }
+
+          if (!(Test-Path $env:LLVM_LLD_LINK)) {
+            throw "LLVM_LLD_LINK missing"
+          }
+
+          $env:PATH = "$env:RC_DIR;$env:NMAKE_DIR;$env:PATH"
+
+          # Ensure the exact RC executable is used by child processes.
+          $env:RC = $env:WINDOWS_RC
+
+          $resolvedRC = Get-Command rc.exe -ErrorAction SilentlyContinue
+
+          if (!$resolvedRC) {
+            throw "rc.exe cannot be resolved before CMake configuration"
+          }
 
           Write-Host "NMAKE=$env:NMAKE_EXE"
+          Write-Host "RC=$env:RC"
+          Write-Host "RC PATH=$($resolvedRC.Source)"
 
           Set-Location $env:BUILD_ROOT
 
@@ -756,6 +864,9 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           Set-Location $env:BUILD_ROOT
+
+          $env:PATH = "$env:RC_DIR;$env:NMAKE_DIR;$env:PATH"
+          $env:RC = $env:WINDOWS_RC
 
           cmake --build ladybird\Build\release --config Release --parallel 4
 
