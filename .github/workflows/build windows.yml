@@ -1,3 +1,4 @@
+
 name: Build Ladybird Windows x64 x86-64-v3
 
 on:
@@ -46,6 +47,9 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Robocopy exit codes 0-7 are successful.
+      # Reset LASTEXITCODE after checking it, otherwise pwsh may
+      # return Robocopy's normal exit code 1 to GitHub Actions.
       - name: Create short build directory and clean binary cache
         run: |
           $ErrorActionPreference = "Stop"
@@ -58,11 +62,16 @@ jobs:
           New-Item -ItemType Directory -Force -Path $root | Out-Null
 
           & robocopy.exe $env:GITHUB_WORKSPACE $root /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /XD .git
-          $rc = $LASTEXITCODE
+          $robocopyExitCode = $LASTEXITCODE
 
-          if ($rc -ge 8) {
-            throw "Robocopy failed: $rc"
+          Write-Host "Robocopy exit code: $robocopyExitCode"
+
+          if ($robocopyExitCode -ge 8) {
+            throw "Robocopy failed: $robocopyExitCode"
           }
+
+          # Robocopy 1-7 means success, not a workflow failure.
+          $global:LASTEXITCODE = 0
 
           $tmp = Join-Path $root "tmp"
           $cache = Join-Path $root ".vcpkg-binary-cache"
@@ -78,6 +87,7 @@ jobs:
 
           Write-Host "Build root: $root"
           Write-Host "vcpkg binary cache initialized empty."
+          Write-Host "Directory initialization completed successfully."
 
       - name: Setup MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -195,6 +205,8 @@ jobs:
             throw "Chocolatey installation failed"
           }
 
+          $global:LASTEXITCODE = 0
+
           $ninjaVersion = "1.13.2"
           $ninjaRoot = Join-Path $env:RUNNER_TEMP "ninja-$ninjaVersion"
           $ninjaZip = Join-Path $env:RUNNER_TEMP "ninja-$ninjaVersion-win.zip"
@@ -234,6 +246,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Git verification failed"
           }
+
+          $global:LASTEXITCODE = 0
 
           Write-Host "Pinned Ninja: $ninjaExe ($nv)"
 
@@ -652,19 +666,13 @@ jobs:
             }
           )
 
-          # ==========================================================
-          # CRITICAL FIX:
-          # Preserve MSVC INCLUDE entries, then append Windows SDK paths.
-          # Do NOT replace INCLUDE with SDK paths alone.
-          # ==========================================================
-
+          # Preserve MSVC INCLUDE entries and append Windows SDK paths.
           $includeEntries = @()
 
           if (![string]::IsNullOrWhiteSpace($env:INCLUDE)) {
             $includeEntries += $env:INCLUDE -split ';'
           }
 
-          # Explicitly add MSVC include roots as a safety net.
           if ($env:VCToolsInstallDir) {
             $includeEntries += Join-Path $env:VCToolsInstallDir "include"
             $includeEntries += Join-Path $env:VCToolsInstallDir "ATLMFC\include"
@@ -674,7 +682,6 @@ jobs:
             $includeEntries += Join-Path $env:VCINSTALLDIR "Auxiliary\VS\include"
           }
 
-          # Append SDK paths without discarding MSVC paths.
           $includeEntries += $sdkIncludeDirs
 
           $includeEntries = @(
@@ -692,7 +699,6 @@ jobs:
             throw "No compiler include directories were found"
           }
 
-          # Verify that vcruntime.h is reachable through INCLUDE.
           $vcruntime = $null
 
           foreach ($dir in $includeEntries) {
@@ -708,11 +714,7 @@ jobs:
             throw "vcruntime.h was not found in the preserved MSVC include paths"
           }
 
-          # The final INCLUDE retains MSVC + SDK directories.
           $includeEnv = $includeEntries -join ";"
-
-          # Apply immediately to this step's process too, so the probe
-          # tests exactly the same environment persisted for later steps.
           $env:INCLUDE = $includeEnv
 
           $rcFlagsParts = @()
@@ -781,7 +783,6 @@ jobs:
 
           Set-Content -Path $toolchainPath -Value $toolchain -Encoding utf8
 
-          # Persist the merged INCLUDE, not the SDK-only list.
           @(
             "INCLUDE=$includeEnv"
             "WINDOWS_RC=$rc"
@@ -792,7 +793,6 @@ jobs:
 
           Write-Host "===== INCLUDE verification ====="
           Write-Host "vcruntime.h: $vcruntime"
-          Write-Host "Merged INCLUDE directories:"
 
           $includeEntries | ForEach-Object {
             Write-Host "  $_"
@@ -801,11 +801,6 @@ jobs:
           Write-Host "===== RC configuration ====="
           Write-Host "rc.exe: $rc"
           Write-Host "RC flags: $rcFlags"
-
-          # ----------------------------------------------------------
-          # Independent C/C++/RC test.
-          # This test now runs with the merged INCLUDE environment.
-          # ----------------------------------------------------------
 
           $probe = Join-Path $env:RUNNER_TEMP "clang-cl-v3-probe"
           $probeBuild = Join-Path $env:RUNNER_TEMP "clang-cl-v3-probe-build"
@@ -914,7 +909,6 @@ jobs:
             throw "Unexpected Ninja version: $ninjaVersion"
           }
 
-          # Verify the merged INCLUDE has not lost MSVC headers.
           $foundVcruntime = $false
 
           foreach ($dir in ($env:INCLUDE -split ';')) {
