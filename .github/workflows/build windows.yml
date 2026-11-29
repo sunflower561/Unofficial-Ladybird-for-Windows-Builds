@@ -59,10 +59,10 @@ jobs:
 
           & robocopy.exe $env:GITHUB_WORKSPACE $root /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /XD .git
 
-          $rc = $LASTEXITCODE
+          $copyExit = $LASTEXITCODE
 
-          if ($rc -ge 8) {
-            throw "Robocopy failed: $rc"
+          if ($copyExit -ge 8) {
+            throw "Robocopy failed: $copyExit"
           }
 
           $global:LASTEXITCODE = 0
@@ -83,6 +83,90 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+
+      # FIX: libvpx invokes MSBuild directly during its vcpkg build.
+      # Register the real Visual Studio MSBuild directory in PATH.
+      - name: Locate and register MSBuild
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          Write-Host "VSINSTALLDIR=$env:VSINSTALLDIR"
+
+          $vsRoot = $null
+
+          if ($env:VSINSTALLDIR -and (Test-Path $env:VSINSTALLDIR)) {
+            $vsRoot = $env:VSINSTALLDIR.TrimEnd('\')
+          }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+
+          if (!$vsRoot -and (Test-Path $vswhere)) {
+            $foundRoot = & $vswhere -latest -products "*" -property installationPath
+
+            if ($foundRoot) {
+              $vsRoot = ($foundRoot | Select-Object -First 1).Trim()
+            }
+          }
+
+          $candidates = @()
+
+          if ($vsRoot) {
+            $candidates += Join-Path $vsRoot "MSBuild\Current\Bin\MSBuild.exe"
+            $candidates += Join-Path $vsRoot "MSBuild\Current\Bin\amd64\MSBuild.exe"
+          }
+
+          if (Test-Path $vswhere) {
+            $allRoots = & $vswhere -all -products "*" -property installationPath
+
+            foreach ($root in $allRoots) {
+              if ($root) {
+                $root = $root.Trim()
+                $candidates += Join-Path $root "MSBuild\Current\Bin\MSBuild.exe"
+                $candidates += Join-Path $root "MSBuild\Current\Bin\amd64\MSBuild.exe"
+              }
+            }
+          }
+
+          $msbuild = $null
+
+          foreach ($candidate in ($candidates | Select-Object -Unique)) {
+            if (Test-Path $candidate -PathType Leaf) {
+              $msbuild = (Resolve-Path $candidate).Path
+              break
+            }
+          }
+
+          if (!$msbuild) {
+            throw "MSBuild.exe was not found in Visual Studio installation"
+          }
+
+          $msbuildDir = Split-Path $msbuild -Parent
+
+          # Make MSBuild available in this step and every following step.
+          $env:PATH = "$msbuildDir;$env:PATH"
+          $msbuildDir | Add-Content $env:GITHUB_PATH
+
+          @(
+            "MSBUILD_EXE=$msbuild"
+            "MSBUILD_DIR=$msbuildDir"
+          ) | Add-Content $env:GITHUB_ENV
+
+          Write-Host "MSBUILD_EXE=$msbuild"
+          Write-Host "MSBUILD_DIR=$msbuildDir"
+
+          $resolved = Get-Command MSBuild.exe -ErrorAction SilentlyContinue
+
+          if (!$resolved) {
+            throw "MSBuild.exe cannot be resolved through PATH"
+          }
+
+          Write-Host "PATH resolved MSBuild: $($resolved.Source)"
+
+          & $msbuild -version -nologo
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "MSBuild verification failed"
+          }
 
       - name: Locate and register MSVC NMAKE
         run: |
@@ -185,7 +269,6 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $version = $env:LLVM_VERSION
-
           $installer = Join-Path $env:RUNNER_TEMP "LLVM-$version-win64.msi"
 
           $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/LLVM-$version-win64.msi"
@@ -334,20 +417,30 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          if (!(Test-Path $env:LLVM_CLANG_CL)) {
-            throw "clang-cl missing"
+          $required = @{
+            "clang-cl" = $env:LLVM_CLANG_CL
+            "lld-link" = $env:LLVM_LLD_LINK
+            "NMAKE" = $env:NMAKE_EXE
+            "MSBuild" = $env:MSBUILD_EXE
+            "Ninja" = $env:NINJA_EXE
           }
 
-          if (!(Test-Path $env:LLVM_LLD_LINK)) {
-            throw "lld-link missing"
+          foreach ($tool in $required.Keys) {
+            $path = $required[$tool]
+
+            if (!$path -or !(Test-Path $path -PathType Leaf)) {
+              throw "$tool missing: $path"
+            }
+
+            Write-Host "$tool = $path"
           }
 
-          if (!(Test-Path $env:NMAKE_EXE)) {
-            throw "NMAKE missing"
+          if (!(Get-Command MSBuild.exe -ErrorAction SilentlyContinue)) {
+            throw "MSBuild is missing from PATH"
           }
 
-          if (!(Test-Path $env:NINJA_EXE)) {
-            throw "Ninja missing"
+          if (!(Get-Command nmake.exe -ErrorAction SilentlyContinue)) {
+            throw "NMAKE is missing from PATH"
           }
 
           cl
@@ -451,7 +544,6 @@ jobs:
           Set-Location "$env:BUILD_ROOT\ladybird"
 
           $manifest = Get-Content vcpkg.json -Raw | ConvertFrom-Json
-
           $baseline = $manifest.'builtin-baseline'
 
           if ([string]::IsNullOrWhiteSpace($baseline)) {
@@ -489,7 +581,6 @@ jobs:
           }
 
           $body = Get-Content $helper -Raw
-
           $old = "find_program(NMAKE nmake REQUIRED)"
 
           $replacement = @'
@@ -547,6 +638,10 @@ jobs:
             throw "NMAKE executable missing"
           }
 
+          if (!(Test-Path $env:MSBUILD_EXE)) {
+            throw "MSBuild executable missing"
+          }
+
           # Locate Windows SDK resource compiler.
           $rc = $null
 
@@ -569,6 +664,7 @@ jobs:
                 Sort-Object Name -Descending |
                 ForEach-Object {
                   $p = Join-Path $_.FullName "x64\rc.exe"
+
                   if (Test-Path $p -PathType Leaf) {
                     Get-Item $p
                   }
@@ -585,7 +681,7 @@ jobs:
             throw "Windows SDK rc.exe not found"
           }
 
-          # Critical fix: expose rc.exe to NMAKE and all child processes.
+          # Make RC visible to NMAKE and all child processes.
           $rcDir = Split-Path $rc -Parent
 
           $env:RC = $rc
@@ -600,13 +696,8 @@ jobs:
             "RC_DIR=$rcDir"
           ) | Add-Content $env:GITHUB_ENV
 
-          Write-Host "========================================"
-          Write-Host "Windows SDK resource compiler"
-          Write-Host "RC=$env:RC"
-          Write-Host "RC_DIR=$rcDir"
-          Write-Host "========================================"
+          Write-Host "Windows SDK resource compiler: $rc"
 
-          # Verify both absolute path and PATH command resolution.
           if (!(Test-Path $env:RC -PathType Leaf)) {
             throw "RC executable does not exist: $env:RC"
           }
@@ -680,7 +771,7 @@ jobs:
           set(VCPKG_CXX_FLAGS "/clang:-march=x86-64-v3")
           set(VCPKG_C_FLAGS_RELEASE "/clang:-march=x86-64-v3")
           set(VCPKG_CXX_FLAGS_RELEASE "/clang:-march=x86-64-v3")
-          set(VCPKG_ENV_PASSTHROUGH CC CXX CFLAGS CXXFLAGS RUSTFLAGS RC WINDOWS_RC RC_DIR INCLUDE NMAKE_EXE)
+          set(VCPKG_ENV_PASSTHROUGH CC CXX CFLAGS CXXFLAGS RUSTFLAGS RC WINDOWS_RC RC_DIR INCLUDE NMAKE_EXE MSBUILD_EXE)
           '@
 
           Set-Content (Join-Path $triplets "x64-windows-v3.cmake") $triplet -Encoding utf8
@@ -757,44 +848,74 @@ jobs:
 
           Write-Host "RC verification successful."
 
+      - name: Verify MSBuild before dependency configuration
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:MSBUILD_EXE)) {
+            throw "MSBUILD_EXE environment variable is missing"
+          }
+
+          if (!(Test-Path $env:MSBUILD_EXE -PathType Leaf)) {
+            throw "MSBuild executable does not exist: $env:MSBUILD_EXE"
+          }
+
+          $msbuildDir = Split-Path $env:MSBUILD_EXE -Parent
+
+          if ($env:PATH -notlike "*$msbuildDir*") {
+            $env:PATH = "$msbuildDir;$env:PATH"
+          }
+
+          $resolved = Get-Command MSBuild.exe -ErrorAction SilentlyContinue
+
+          if (!$resolved) {
+            throw "MSBuild.exe cannot be resolved from PATH"
+          }
+
+          Write-Host "MSBUILD_EXE=$env:MSBUILD_EXE"
+          Write-Host "Resolved MSBuild=$($resolved.Source)"
+
+          & $env:MSBUILD_EXE -version -nologo
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "MSBuild execution test failed"
+          }
+
+          Write-Host "MSBuild verification successful."
+
       - name: Configure Ladybird and build dependencies
         run: |
           $ErrorActionPreference = "Stop"
 
-          if (!(Test-Path $env:NMAKE_EXE)) {
-            throw "NMAKE_EXE missing"
+          $required = @(
+            $env:NMAKE_EXE
+            $env:MSBUILD_EXE
+            $env:RC
+            $env:WINDOWS_RC
+            $env:LLVM_CLANG_CL
+            $env:LLVM_LLD_LINK
+          )
+
+          foreach ($path in $required) {
+            if (!$path -or !(Test-Path $path -PathType Leaf)) {
+              throw "Required build tool missing: $path"
+            }
           }
 
-          if (!(Test-Path $env:RC)) {
-            throw "RC executable missing"
-          }
-
-          if (!(Test-Path $env:WINDOWS_RC)) {
-            throw "WINDOWS_RC missing"
-          }
-
-          if (!(Test-Path $env:LLVM_CLANG_CL)) {
-            throw "LLVM_CLANG_CL missing"
-          }
-
-          if (!(Test-Path $env:LLVM_LLD_LINK)) {
-            throw "LLVM_LLD_LINK missing"
-          }
-
-          $env:PATH = "$env:RC_DIR;$env:NMAKE_DIR;$env:PATH"
-
-          # Ensure the exact RC executable is used by child processes.
+          $env:PATH = "$env:MSBUILD_DIR;$env:RC_DIR;$env:NMAKE_DIR;$env:PATH"
           $env:RC = $env:WINDOWS_RC
 
-          $resolvedRC = Get-Command rc.exe -ErrorAction SilentlyContinue
-
-          if (!$resolvedRC) {
-            throw "rc.exe cannot be resolved before CMake configuration"
+          if (!(Get-Command MSBuild.exe -ErrorAction SilentlyContinue)) {
+            throw "MSBuild is not in PATH before CMake configuration"
           }
 
-          Write-Host "NMAKE=$env:NMAKE_EXE"
+          if (!(Get-Command rc.exe -ErrorAction SilentlyContinue)) {
+            throw "rc.exe is not in PATH before CMake configuration"
+          }
+
+          Write-Host "MSBuild=$env:MSBUILD_EXE"
           Write-Host "RC=$env:RC"
-          Write-Host "RC PATH=$($resolvedRC.Source)"
+          Write-Host "NMAKE=$env:NMAKE_EXE"
 
           Set-Location $env:BUILD_ROOT
 
@@ -865,8 +986,12 @@ jobs:
 
           Set-Location $env:BUILD_ROOT
 
-          $env:PATH = "$env:RC_DIR;$env:NMAKE_DIR;$env:PATH"
+          $env:PATH = "$env:MSBUILD_DIR;$env:RC_DIR;$env:NMAKE_DIR;$env:PATH"
           $env:RC = $env:WINDOWS_RC
+
+          if (!(Get-Command MSBuild.exe -ErrorAction SilentlyContinue)) {
+            throw "MSBuild missing during Ladybird build"
+          }
 
           cmake --build ladybird\Build\release --config Release --parallel 4
 
@@ -1080,7 +1205,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path $upload | Out-Null
 
           $prefix = Join-Path $env:BUILD_ROOT "runtime-install"
-
           $inventory = Join-Path $upload "PACKAGE-INVENTORY.txt"
 
           if (Test-Path $prefix) {
@@ -1103,6 +1227,7 @@ jobs:
           Ladybird ref: $env:LADYBIRD_REF
           Ladybird commit: $env:LADYBIRD_SHA
           vcpkg baseline: $env:VCPKG_BASELINE
+          MSBuild: $env:MSBUILD_EXE
           "@ | Set-Content (Join-Path $upload "BUILD-INFO.txt")
 
       - name: Create ZIP and SHA256
