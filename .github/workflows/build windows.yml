@@ -1,13 +1,12 @@
-
 name: Build Ladybird Windows x64
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Ladybird upstream branch, tag or commit SHA"
+        description: "Ladybird branch, tag, or commit SHA"
         required: true
-        default: "master"
+        default: "release/2026.48"
         type: string
       publish_release:
         description: "Publish GitHub pre-release"
@@ -19,21 +18,21 @@ permissions:
   contents: write
 
 concurrency:
-  group: ladybird-windows-x64
+  group: ladybird-windows-x64-v3
   cancel-in-progress: false
 
 jobs:
   build:
-    name: Windows x64 - Ladybird
+    name: Windows x64 x86-64-v3
     runs-on: windows-2025
     timeout-minutes: 360
 
     env:
-      LLVM_VERSION: "23.1.6"
-      VCPKG_DISABLE_METRICS: "1"
-      VCPKG_DEFAULT_TRIPLET: "x64-windows-v3"
-      VCPKG_HOST_TRIPLET: "x64-windows"
+      VCPKG_DISABLE_METRICS: 1
+      VCPKG_DEFAULT_TRIPLET: x64-windows
       RUSTFLAGS: "-C target-cpu=x86-64-v3"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+      LLVM_VERSION: "23.1.6"
 
     defaults:
       run:
@@ -45,216 +44,32 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Create short build directory
+      - name: Create short physical build directory
         run: |
           $ErrorActionPreference = "Stop"
-
           $root = Join-Path $env:RUNNER_TEMP "lb"
-
           if (Test-Path $root) {
             Remove-Item $root -Recurse -Force
           }
-
           New-Item -ItemType Directory -Force -Path $root | Out-Null
-
           & robocopy.exe $env:GITHUB_WORKSPACE $root /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /XD .git
-
-          $copyExit = $LASTEXITCODE
-
-          if ($copyExit -ge 8) {
-            throw "Robocopy failed: $copyExit"
-          }
-
-          $global:LASTEXITCODE = 0
-
+          $rc = $LASTEXITCODE
+          if ($rc -ge 8) { throw "Robocopy failed: $rc" }
           $tmp = Join-Path $root "tmp"
           $cache = Join-Path $root ".vcpkg-binary-cache"
-
           New-Item -ItemType Directory -Force -Path $tmp,$cache | Out-Null
-
-          @(
-            "BUILD_ROOT=$root"
-            "TEMP=$tmp"
-            "TMP=$tmp"
-            "VCPKG_DEFAULT_BINARY_CACHE=$cache"
-          ) | Add-Content $env:GITHUB_ENV
-
-      - name: Setup MSVC environment
+          [IO.File]::AppendAllText(
+            $env:GITHUB_ENV,
+            "BUILD_ROOT=$root`nTEMP=$tmp`nTMP=$tmp`nVCPKG_DEFAULT_BINARY_CACHE=$cache`n",
+            [Text.UTF8Encoding]::new($false)
+          )
+          Write-Host "Build root: $root"
+          Write-Host "Robocopy exit code: $rc"
+          $global:LASTEXITCODE = 0
+      - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-
-      # FIX: libvpx invokes MSBuild directly during its vcpkg build.
-      # Register the real Visual Studio MSBuild directory in PATH.
-      - name: Locate and register MSBuild
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          Write-Host "VSINSTALLDIR=$env:VSINSTALLDIR"
-
-          $vsRoot = $null
-
-          if ($env:VSINSTALLDIR -and (Test-Path $env:VSINSTALLDIR)) {
-            $vsRoot = $env:VSINSTALLDIR.TrimEnd('\')
-          }
-
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-
-          if (!$vsRoot -and (Test-Path $vswhere)) {
-            $foundRoot = & $vswhere -latest -products "*" -property installationPath
-
-            if ($foundRoot) {
-              $vsRoot = ($foundRoot | Select-Object -First 1).Trim()
-            }
-          }
-
-          $candidates = @()
-
-          if ($vsRoot) {
-            $candidates += Join-Path $vsRoot "MSBuild\Current\Bin\MSBuild.exe"
-            $candidates += Join-Path $vsRoot "MSBuild\Current\Bin\amd64\MSBuild.exe"
-          }
-
-          if (Test-Path $vswhere) {
-            $allRoots = & $vswhere -all -products "*" -property installationPath
-
-            foreach ($root in $allRoots) {
-              if ($root) {
-                $root = $root.Trim()
-                $candidates += Join-Path $root "MSBuild\Current\Bin\MSBuild.exe"
-                $candidates += Join-Path $root "MSBuild\Current\Bin\amd64\MSBuild.exe"
-              }
-            }
-          }
-
-          $msbuild = $null
-
-          foreach ($candidate in ($candidates | Select-Object -Unique)) {
-            if (Test-Path $candidate -PathType Leaf) {
-              $msbuild = (Resolve-Path $candidate).Path
-              break
-            }
-          }
-
-          if (!$msbuild) {
-            throw "MSBuild.exe was not found in Visual Studio installation"
-          }
-
-          $msbuildDir = Split-Path $msbuild -Parent
-
-          # Make MSBuild available in this step and every following step.
-          $env:PATH = "$msbuildDir;$env:PATH"
-          $msbuildDir | Add-Content $env:GITHUB_PATH
-
-          @(
-            "MSBUILD_EXE=$msbuild"
-            "MSBUILD_DIR=$msbuildDir"
-          ) | Add-Content $env:GITHUB_ENV
-
-          Write-Host "MSBUILD_EXE=$msbuild"
-          Write-Host "MSBUILD_DIR=$msbuildDir"
-
-          $resolved = Get-Command MSBuild.exe -ErrorAction SilentlyContinue
-
-          if (!$resolved) {
-            throw "MSBuild.exe cannot be resolved through PATH"
-          }
-
-          Write-Host "PATH resolved MSBuild: $($resolved.Source)"
-
-          & $msbuild -version -nologo
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "MSBuild verification failed"
-          }
-
-      - name: Locate and register MSVC NMAKE
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          Write-Host "VSINSTALLDIR=$env:VSINSTALLDIR"
-          Write-Host "VCToolsInstallDir=$env:VCToolsInstallDir"
-          Write-Host "VCToolsVersion=$env:VCToolsVersion"
-
-          if (!$env:VCToolsInstallDir) {
-            throw "VCToolsInstallDir is missing"
-          }
-
-          $toolRoot = $env:VCToolsInstallDir.TrimEnd('\')
-
-          $candidates = @(
-            "$toolRoot\bin\HostX64\x64\nmake.exe"
-            "$toolRoot\bin\HostX86\x64\nmake.exe"
-            "$toolRoot\bin\HostX64\x86\nmake.exe"
-            "$toolRoot\bin\HostX86\x86\nmake.exe"
-          )
-
-          $nmake = $null
-
-          foreach ($candidate in $candidates) {
-            if (Test-Path $candidate -PathType Leaf) {
-              $nmake = (Resolve-Path $candidate).Path
-              break
-            }
-          }
-
-          if (!$nmake) {
-            $binRoot = Join-Path $toolRoot "bin"
-
-            if (Test-Path $binRoot) {
-              $found = Get-ChildItem $binRoot -Filter nmake.exe -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-
-              if ($found) {
-                $nmake = $found.FullName
-              }
-            }
-          }
-
-          if (!$nmake) {
-            $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-
-            if (Test-Path $vswhere) {
-              $vsPath = & $vswhere -latest -products "*" -property installationPath
-
-              if ($vsPath) {
-                $msvcRoot = Join-Path ($vsPath | Select-Object -First 1).Trim() "VC\Tools\MSVC"
-
-                if (Test-Path $msvcRoot) {
-                  $found = Get-ChildItem $msvcRoot -Filter nmake.exe -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-
-                  if ($found) {
-                    $nmake = $found.FullName
-                  }
-                }
-              }
-            }
-          }
-
-          if (!$nmake -or !(Test-Path $nmake -PathType Leaf)) {
-            throw "MSVC NMAKE executable was not found"
-          }
-
-          $nmakeDir = Split-Path $nmake -Parent
-
-          $env:PATH = "$nmakeDir;$env:PATH"
-
-          $nmakeDir | Add-Content $env:GITHUB_PATH
-
-          "NMAKE_EXE=$nmake" | Add-Content $env:GITHUB_ENV
-          "NMAKE_DIR=$nmakeDir" | Add-Content $env:GITHUB_ENV
-
-          Write-Host "NMAKE_EXE=$nmake"
-          Write-Host "NMAKE_DIR=$nmakeDir"
-
-          if (!(Get-Command nmake.exe -ErrorAction SilentlyContinue)) {
-            throw "NMAKE cannot be resolved"
-          }
-
-          if (!(Test-Path $nmake -PathType Leaf)) {
-            throw "NMAKE executable does not exist"
-          }
-
-          $global:LASTEXITCODE = 0
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -264,673 +79,245 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install LLVM 23.1.6
+      - name: Install pinned LLVM 23.1.6
         run: |
           $ErrorActionPreference = "Stop"
-
           $version = $env:LLVM_VERSION
           $installer = Join-Path $env:RUNNER_TEMP "LLVM-$version-win64.msi"
-
           $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/LLVM-$version-win64.msi"
-
-          Invoke-WebRequest -Uri $url -OutFile $installer
-
-          if (!(Test-Path $installer)) {
-            throw "LLVM installer missing"
-          }
-
-          if ((Get-Item $installer).Length -lt 100MB) {
-            throw "LLVM installer is unexpectedly small"
-          }
-
           $log = Join-Path $env:RUNNER_TEMP "llvm-install.log"
-
-          $args = @(
-            "/i"
-            "`"$installer`""
-            "/qn"
-            "/norestart"
-            "/L*v"
-            "`"$log`""
-          )
-
-          $p = Start-Process msiexec.exe -ArgumentList $args -Wait -PassThru
-
-          if ($p.ExitCode -notin @(0,3010)) {
-            if (Test-Path $log) {
-              Get-Content $log -Tail 150
-            }
-
-            throw "LLVM installation failed: $($p.ExitCode)"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          if (!(Test-Path $installer) -or (Get-Item $installer).Length -lt 100MB) {
+            throw "LLVM installer download is missing or unexpectedly small"
           }
-
+          $arguments = @("/i", "`"$installer`"", "/qn", "/norestart", "/L*v", "`"$log`"")
+          $process = Start-Process -FilePath "msiexec.exe" -ArgumentList $arguments -Wait -PassThru
+          if ($process.ExitCode -notin @(0, 3010)) {
+            if (Test-Path $log) { Get-Content $log -Tail 150 }
+            throw "LLVM installation failed: $($process.ExitCode)"
+          }
           $clang = $null
-
-          $candidates = @(
-            "C:\Program Files\LLVM\bin\clang-cl.exe"
-            "C:\Program Files (x86)\LLVM\bin\clang-cl.exe"
-            "C:\LLVM\23.1.6\bin\clang-cl.exe"
+          foreach ($candidate in @(
+            "C:\Program Files\LLVM\bin\clang-cl.exe",
+            "C:\Program Files (x86)\LLVM\bin\clang-cl.exe",
+            "C:\LLVM\23.1.6\bin\clang-cl.exe",
             "C:\LLVM\bin\clang-cl.exe"
-          )
-
-          foreach ($candidate in $candidates) {
-            if (Test-Path $candidate) {
-              $clang = $candidate
-              break
-            }
+          )) {
+            if (Test-Path $candidate) { $clang = $candidate; break }
           }
-
           if (!$clang) {
-            foreach ($dir in @(
-              "C:\Program Files\LLVM"
-              "C:\Program Files (x86)\LLVM"
-              "C:\LLVM"
-            )) {
-              if (Test-Path $dir) {
-                $f = Get-ChildItem $dir -Filter clang-cl.exe -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-
-                if ($f) {
-                  $clang = $f.FullName
-                  break
-                }
+            foreach ($root in @("C:\Program Files\LLVM", "C:\Program Files (x86)\LLVM", "C:\LLVM")) {
+              if (Test-Path $root) {
+                $found = Get-ChildItem $root -Filter "clang-cl.exe" -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($found) { $clang = $found.FullName; break }
               }
             }
           }
-
           if (!$clang) {
-            throw "clang-cl.exe not found"
+            if (Test-Path $log) { Get-Content $log -Tail 150 }
+            throw "clang-cl.exe not found after LLVM installation"
           }
-
           $bin = Split-Path $clang -Parent
+          $llvmRoot = Split-Path $bin -Parent
           $lld = Join-Path $bin "lld-link.exe"
-
-          if (!(Test-Path $lld)) {
-            throw "lld-link.exe not found"
-          }
-
-          $ver = (& $clang --version | Out-String)
-
-          if ($ver -notmatch "23\.1\.6") {
-            throw "Unexpected LLVM version: $ver"
-          }
-
-          @(
-            "LLVM_CLANG_CL=$clang"
-            "LLVM_LLD_LINK=$lld"
-            "CC=$clang"
-            "CXX=$clang"
-          ) | Add-Content $env:GITHUB_ENV
-
-          $bin | Add-Content $env:GITHUB_PATH
-
-          Write-Host "LLVM installed: $clang"
-
+          if (!(Test-Path $lld)) { throw "lld-link.exe not found: $lld" }
+          $versionOutput = (& $clang --version | Out-String)
+          Write-Host $versionOutput
+          if ($versionOutput -notmatch "23\.1\.6") { throw "Unexpected LLVM version: $versionOutput" }
+          "LLVM_ROOT=$llvmRoot" >> $env:GITHUB_ENV
+          "LLVM_CLANG_CL=$clang" >> $env:GITHUB_ENV
+          "LLVM_LLD_LINK=$lld" >> $env:GITHUB_ENV
+          "$bin" >> $env:GITHUB_PATH
+          Write-Host "LLVM $version installed and verified."
       - name: Install remaining build tools
         run: |
           $ErrorActionPreference = "Stop"
-
           choco install ninja cmake git 7zip -y
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Chocolatey installation failed"
-          }
-
-          $global:LASTEXITCODE = 0
-
-          $version = "1.13.2"
-
-          $ninjaRoot = Join-Path $env:RUNNER_TEMP "ninja-$version"
-          $ninjaZip = Join-Path $env:RUNNER_TEMP "ninja-$version-win.zip"
-
-          New-Item -ItemType Directory -Force -Path $ninjaRoot | Out-Null
-
-          Invoke-WebRequest `
-            -Uri "https://github.com/ninja-build/ninja/releases/download/v$version/ninja-win.zip" `
-            -OutFile $ninjaZip
-
-          Expand-Archive -Path $ninjaZip -DestinationPath $ninjaRoot -Force
-
-          $ninjaExe = Join-Path $ninjaRoot "ninja.exe"
-
-          if (!(Test-Path $ninjaExe)) {
-            throw "Ninja executable missing"
-          }
-
-          $ninjaRoot | Add-Content $env:GITHUB_PATH
-
-          "NINJA_EXE=$ninjaExe" | Add-Content $env:GITHUB_ENV
-
-          $nv = (& $ninjaExe --version | Out-String).Trim()
-
-          if ($nv -ne $version) {
-            throw "Unexpected Ninja version: $nv"
-          }
-
+          if ($LASTEXITCODE -ne 0) { throw "Build tools installation failed" }
           cmake --version
+          ninja --version
           git --version
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Build tool verification failed"
-          }
-
       - name: Verify toolchain
         run: |
           $ErrorActionPreference = "Stop"
-
-          $required = @{
-            "clang-cl" = $env:LLVM_CLANG_CL
-            "lld-link" = $env:LLVM_LLD_LINK
-            "NMAKE" = $env:NMAKE_EXE
-            "MSBuild" = $env:MSBUILD_EXE
-            "Ninja" = $env:NINJA_EXE
-          }
-
-          foreach ($tool in $required.Keys) {
-            $path = $required[$tool]
-
-            if (!$path -or !(Test-Path $path -PathType Leaf)) {
-              throw "$tool missing: $path"
-            }
-
-            Write-Host "$tool = $path"
-          }
-
-          if (!(Get-Command MSBuild.exe -ErrorAction SilentlyContinue)) {
-            throw "MSBuild is missing from PATH"
-          }
-
-          if (!(Get-Command nmake.exe -ErrorAction SilentlyContinue)) {
-            throw "NMAKE is missing from PATH"
-          }
-
+          $version = (& $env:LLVM_CLANG_CL --version | Out-String)
+          if ($version -notmatch "23\.1\.6") { throw "Expected LLVM 23.1.6" }
+          & $env:LLVM_LLD_LINK --version
+          if ($LASTEXITCODE -ne 0) { throw "LLD verification failed" }
           cl
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "MSVC environment unavailable"
-          }
-
           rustc -vV
           cargo --version
           python --version
-
           git config --global core.longpaths true
-
-      - name: Checkout requested Ladybird ref
+          Write-Host "Toolchain verification completed."
+      - name: Checkout Ladybird
         run: |
           $ErrorActionPreference = "Stop"
-
           Set-Location $env:BUILD_ROOT
-
-          $requestedRef = "${{ inputs.ref }}"
-
-          if ([string]::IsNullOrWhiteSpace($requestedRef)) {
-            throw "Ladybird ref cannot be empty"
-          }
-
           git clone https://github.com/LadybirdBrowser/ladybird.git ladybird
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Ladybird clone failed"
-          }
-
+          if ($LASTEXITCODE -ne 0) { throw "Ladybird clone failed" }
           Set-Location ladybird
-
-          git fetch --force --tags origin "$requestedRef"
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to fetch ref: $requestedRef"
-          }
-
+          git fetch --tags origin "${{ inputs.ref }}"
+          if ($LASTEXITCODE -ne 0) { throw "Unable to fetch requested Ladybird ref" }
           git checkout --detach FETCH_HEAD
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Ladybird checkout failed"
-          }
-
+          if ($LASTEXITCODE -ne 0) { throw "Ladybird checkout failed" }
           git submodule update --init --recursive
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Submodule update failed"
-          }
-
+          if ($LASTEXITCODE -ne 0) { throw "Submodule update failed" }
           $sha = (git rev-parse HEAD).Trim()
-
-          @(
-            "LADYBIRD_SHA=$sha"
-            "LADYBIRD_REF=$requestedRef"
-          ) | Add-Content $env:GITHUB_ENV
-
-          Write-Host "Ladybird ref: $requestedRef"
+          "LADYBIRD_SHA=$sha" >> $env:GITHUB_ENV
           Write-Host "Ladybird commit: $sha"
-
-      - name: Apply x86-64-v3 compiler settings
+      - name: Patch Windows CrashReport warning
         run: |
           $ErrorActionPreference = "Stop"
-
-          $cpu = Join-Path $env:BUILD_ROOT "ladybird\Meta\CMake\compile_options.cmake"
-
-          if (!(Test-Path $cpu)) {
-            throw "compile_options.cmake not found"
+          $file = Join-Path $env:BUILD_ROOT "ladybird\Libraries\LibWebView\CrashReport.cpp"
+          if (!(Test-Path $file)) { throw "CrashReport.cpp not found" }
+          $source = Get-Content $file -Raw
+          $oldGlobal = 'static DisableSandbox s_disable_sandbox { DisableSandbox::No };'
+          $newGlobal = @'
+          #if !defined(AK_OS_WINDOWS)
+          static DisableSandbox s_disable_sandbox { DisableSandbox::No };
+          #endif
+          '@.Trim()
+          if (!$source.Contains($oldGlobal)) { throw "CrashReport global variable patch anchor not found" }
+          $source = $source.Replace($oldGlobal, $newGlobal)
+          $pattern = '(?s)void CrashReport::set_sandbox_is_disabled\(DisableSandbox disable_sandbox\)\s*\{\s*s_disable_sandbox = disable_sandbox;\s*\}'
+          $replacement = @'
+          void CrashReport::set_sandbox_is_disabled(DisableSandbox disable_sandbox)
+          {
+          #if !defined(AK_OS_WINDOWS)
+              s_disable_sandbox = disable_sandbox;
+          #else
+              (void)disable_sandbox;
+          #endif
           }
-
-          $cs = Get-Content $cpu -Raw
-
-          $oldCpp = "add_cxx_compile_options(-march=native)"
-          $newCpp = "add_cxx_compile_options(-march=x86-64-v3)"
-
+          '@.Trim()
+          $regex = [regex]::new($pattern)
+          if ($regex.Matches($source).Count -ne 1) { throw "CrashReport function patch anchor not found uniquely" }
+          $source = $regex.Replace($source, $replacement, 1)
+          [IO.File]::WriteAllText($file, $source, [Text.UTF8Encoding]::new($false))
+          $verify = Get-Content $file -Raw
+          if ($verify -notmatch '(?s)#if !defined\(AK_OS_WINDOWS\)\s+static DisableSandbox') {
+            throw "CrashReport patch verification failed"
+          }
+          Write-Host "CrashReport.cpp patched."
+      - name: Patch FontSkia and CPU target
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ladybird = Join-Path $env:BUILD_ROOT "ladybird"
+          $fontFile = Join-Path $ladybird "Services\Compositor\FontSkia.cpp"
+          if (!(Test-Path $fontFile)) { throw "FontSkia.cpp not found" }
+          $fontSource = Get-Content $fontFile -Raw
+          $oldFont = "static bool s_use_test_font_rendering { false };"
+          $newFont = "[[maybe_unused]] static bool s_use_test_font_rendering { false };"
+          if (!$fontSource.Contains($oldFont)) { throw "FontSkia patch anchor not found" }
+          $fontSource = $fontSource.Replace($oldFont, $newFont)
+          [IO.File]::WriteAllText($fontFile, $fontSource, [Text.UTF8Encoding]::new($false))
+          if ((Get-Content $fontFile -Raw) -notmatch '\[\[maybe_unused\]\]\s+static bool s_use_test_font_rendering') {
+            throw "FontSkia patch verification failed"
+          }
+          $cpuFile = Join-Path $ladybird "Meta\CMake\compile_options.cmake"
+          if (!(Test-Path $cpuFile)) { throw "compile_options.cmake not found" }
+          $cpuSource = Get-Content $cpuFile -Raw
+          $oldMarch = "add_cxx_compile_options(-march=native)"
+          $newMarch = "add_cxx_compile_options(-march=x86-64-v3)"
           $oldRust = "set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=native)"
           $newRust = "set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=x86-64-v3)"
-
-          if ($cs.Contains($oldCpp)) {
-            $cs = $cs.Replace($oldCpp,$newCpp)
-          }
-
-          if ($cs.Contains($oldRust)) {
-            $cs = $cs.Replace($oldRust,$newRust)
-          }
-
-          [IO.File]::WriteAllText($cpu,$cs,[Text.UTF8Encoding]::new($false))
-
-          $verify = Get-Content $cpu -Raw
-
-          if ($verify.Contains($oldCpp) -or $verify.Contains($oldRust)) {
-            throw "Native CPU target was not replaced"
-          }
-
+          if ([regex]::Matches($cpuSource, [regex]::Escape($oldMarch)).Count -ne 1) { throw "Expected one -march=native entry" }
+          if ([regex]::Matches($cpuSource, [regex]::Escape($oldRust)).Count -ne 1) { throw "Expected one Rust native CPU target entry" }
+          $cpuSource = $cpuSource.Replace($oldMarch, $newMarch).Replace($oldRust, $newRust)
+          [IO.File]::WriteAllText($cpuFile, $cpuSource, [Text.UTF8Encoding]::new($false))
+          $cpuVerify = Get-Content $cpuFile -Raw
+          if ($cpuVerify.Contains($oldMarch) -or $cpuVerify.Contains($oldRust)) { throw "Native CPU target remains" }
+          if (!$cpuVerify.Contains($newMarch) -or !$cpuVerify.Contains($newRust)) { throw "x86-64-v3 CPU patch verification failed" }
+          Write-Host "C++ and Rust CPU targets patched to x86-64-v3."
       - name: Read upstream vcpkg baseline
         run: |
           $ErrorActionPreference = "Stop"
-
           Set-Location "$env:BUILD_ROOT\ladybird"
-
           $manifest = Get-Content vcpkg.json -Raw | ConvertFrom-Json
           $baseline = $manifest.'builtin-baseline'
-
-          if ([string]::IsNullOrWhiteSpace($baseline)) {
-            throw "vcpkg builtin-baseline missing"
-          }
-
-          "VCPKG_BASELINE=$baseline" | Add-Content $env:GITHUB_ENV
-
+          if ([string]::IsNullOrWhiteSpace($baseline)) { throw "vcpkg builtin-baseline missing" }
+          "VCPKG_BASELINE=$baseline" >> $env:GITHUB_ENV
           Write-Host "vcpkg baseline: $baseline"
-
-      - name: Checkout and patch vcpkg NMAKE helper
+      - name: Checkout and bootstrap vcpkg
         run: |
           $ErrorActionPreference = "Stop"
-
           Set-Location $env:BUILD_ROOT
-
           git clone https://github.com/microsoft/vcpkg.git vcpkg
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "vcpkg clone failed"
-          }
-
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg clone failed" }
           Set-Location vcpkg
-
           git checkout --detach "$env:VCPKG_BASELINE"
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "vcpkg baseline checkout failed"
-          }
-
-          $helper = Join-Path $env:BUILD_ROOT "vcpkg\scripts\cmake\vcpkg_build_nmake.cmake"
-
-          if (!(Test-Path $helper)) {
-            throw "vcpkg_build_nmake.cmake not found"
-          }
-
-          $body = Get-Content $helper -Raw
-          $old = "find_program(NMAKE nmake REQUIRED)"
-
-          $replacement = @'
-          if(DEFINED ENV{NMAKE_EXE} AND EXISTS "$ENV{NMAKE_EXE}")
-              set(NMAKE "$ENV{NMAKE_EXE}")
-              message(STATUS "Using NMAKE from NMAKE_EXE: ${NMAKE}")
-          else()
-              find_program(NMAKE nmake REQUIRED)
-          endif()
-          '@
-
-          if ($body.Contains($old)) {
-            $body = $body.Replace($old,$replacement)
-          }
-          elseif ($body -notmatch 'Using NMAKE from NMAKE_EXE') {
-            throw "Unexpected vcpkg NMAKE helper; refusing unsafe patch"
-          }
-
-          [IO.File]::WriteAllText(
-            $helper,
-            $body,
-            [Text.UTF8Encoding]::new($false)
-          )
-
-          if ((Get-Content $helper -Raw) -notmatch 'Using NMAKE from NMAKE_EXE') {
-            throw "NMAKE helper patch verification failed"
-          }
-
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg baseline checkout failed" }
           .\bootstrap-vcpkg.bat -disableMetrics
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "vcpkg bootstrap failed"
-          }
-
-          $root = (Get-Location).Path
-
-          "VCPKG_ROOT=$root" | Add-Content $env:GITHUB_ENV
-          "$root" | Add-Content $env:GITHUB_PATH
-
-      - name: Create x86-64-v3 triplet and toolchain
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg bootstrap failed" }
+          $vcpkgRoot = (Get-Location).Path
+          "VCPKG_ROOT=$vcpkgRoot" >> $env:GITHUB_ENV
+          "$vcpkgRoot" >> $env:GITHUB_PATH
+      - name: Create dav1d MSVC overlay
         run: |
           $ErrorActionPreference = "Stop"
-
-          $overlay = Join-Path $env:BUILD_ROOT "vcpkg-overlays"
-          $triplets = Join-Path $overlay "triplets"
-          $toolchains = Join-Path $overlay "toolchains"
-
-          New-Item -ItemType Directory -Force -Path $triplets,$toolchains | Out-Null
-
-          $clang = $env:LLVM_CLANG_CL
-          $lld = $env:LLVM_LLD_LINK
-          $nmake = $env:NMAKE_EXE
-
-          if (!(Test-Path $nmake)) {
-            throw "NMAKE executable missing"
-          }
-
-          if (!(Test-Path $env:MSBUILD_EXE)) {
-            throw "MSBuild executable missing"
-          }
-
-          # Locate Windows SDK resource compiler.
-          $rc = $null
-
-          $rcCandidates = @(
-            "C:\Program Files (x86)\Windows Kits\10\bin\x64\rc.exe"
+          $sourcePort = Join-Path $env:VCPKG_ROOT "ports\dav1d"
+          $overlayRoot = Join-Path $env:BUILD_ROOT "vcpkg-overlays\ports"
+          $overlayPort = Join-Path $overlayRoot "dav1d"
+          if (!(Test-Path "$sourcePort\portfile.cmake")) { throw "Original dav1d portfile not found" }
+          New-Item -ItemType Directory -Force -Path $overlayPort | Out-Null
+          Copy-Item "$sourcePort\*" $overlayPort -Recurse -Force
+          $portfile = Join-Path $overlayPort "portfile.cmake"
+          $content = Get-Content $portfile -Raw
+          $anchor = "    HEAD_REF master`r`n)"
+          if (!$content.Contains($anchor)) { $anchor = "    HEAD_REF master`n)" }
+          if (!$content.Contains($anchor)) { throw "Cannot locate dav1d portfile insertion point" }
+          $patchLines = @(
+            ""
+            "# Local compatibility fix for MSVC preprocessing."
+            'set(_dav1d_stdatomic "${SOURCE_PATH}/include/compat/msvc/stdatomic.h")'
+            'if (EXISTS "${_dav1d_stdatomic}")'
+            '    file(READ "${_dav1d_stdatomic}" _dav1d_stdatomic_content)'
+            '    set(_dav1d_old_condition'
+            '        "#if defined(__clang__) && __has_include_next(<stdatomic.h>)"'
+            '    )'
+            '    set(_dav1d_new_condition'
+            '        "#if defined(__clang__)"'
+            '    )'
+            '    string(FIND "${_dav1d_stdatomic_content}" "${_dav1d_old_condition}" _dav1d_condition_position)'
+            '    if (_dav1d_condition_position EQUAL -1)'
+            '        message(FATAL_ERROR "dav1d stdatomic.h patch anchor not found")'
+            '    endif()'
+            '    string(REPLACE "${_dav1d_old_condition}" "${_dav1d_new_condition}" _dav1d_stdatomic_patched "${_dav1d_stdatomic_content}")'
+            '    file(WRITE "${_dav1d_stdatomic}" "${_dav1d_stdatomic_patched}")'
+            '    message(STATUS "Applied dav1d MSVC stdatomic.h compatibility patch")'
+            'else()'
+            '    message(FATAL_ERROR "dav1d stdatomic.h not found")'
+            'endif()'
           )
-
-          foreach ($candidate in $rcCandidates) {
-            if (Test-Path $candidate -PathType Leaf) {
-              $rc = (Resolve-Path $candidate).Path
-              break
-            }
+          $patch = ($patchLines -join "`n") + "`n"
+          $insertAt = $content.IndexOf($anchor) + $anchor.Length
+          $content = $content.Insert($insertAt, "`n" + $patch)
+          Set-Content -Path $portfile -Value $content -Encoding utf8
+          if ((Get-Content $portfile -Raw) -notmatch "Applied dav1d MSVC stdatomic.h compatibility patch") {
+            throw "dav1d overlay patch insertion failed"
           }
-
-          if (!$rc) {
-            $sdkBin = "C:\Program Files (x86)\Windows Kits\10\bin"
-
-            if (Test-Path $sdkBin) {
-              $found = Get-ChildItem $sdkBin -Directory |
-                Sort-Object Name -Descending |
-                ForEach-Object {
-                  $p = Join-Path $_.FullName "x64\rc.exe"
-
-                  if (Test-Path $p -PathType Leaf) {
-                    Get-Item $p
-                  }
-                } |
-                Select-Object -First 1
-
-              if ($found) {
-                $rc = $found.FullName
-              }
-            }
-          }
-
-          if (!$rc -or !(Test-Path $rc -PathType Leaf)) {
-            throw "Windows SDK rc.exe not found"
-          }
-
-          # Make RC visible to NMAKE and all child processes.
-          $rcDir = Split-Path $rc -Parent
-
-          $env:RC = $rc
-          $env:WINDOWS_RC = $rc
-          $env:PATH = "$rcDir;$env:PATH"
-
-          $rcDir | Add-Content $env:GITHUB_PATH
-
-          @(
-            "RC=$rc"
-            "WINDOWS_RC=$rc"
-            "RC_DIR=$rcDir"
-          ) | Add-Content $env:GITHUB_ENV
-
-          Write-Host "Windows SDK resource compiler: $rc"
-
-          if (!(Test-Path $env:RC -PathType Leaf)) {
-            throw "RC executable does not exist: $env:RC"
-          }
-
-          $resolvedRC = Get-Command rc.exe -ErrorAction SilentlyContinue
-
-          if (!$resolvedRC) {
-            throw "rc.exe cannot be resolved through PATH"
-          }
-
-          Write-Host "Resolved rc.exe: $($resolvedRC.Source)"
-
-          # Verify Windows SDK include directories.
-          $sdkDir = "C:\Program Files (x86)\Windows Kits\10"
-
-          $latest = Get-ChildItem "$sdkDir\Include" -Directory |
-            Sort-Object Name -Descending |
-            Select-Object -First 1
-
-          if (!$latest) {
-            throw "Windows SDK Include directory missing"
-          }
-
-          $sdkRoot = Join-Path "$sdkDir\Include" $latest.Name
-
-          $sdkIncludes = @("um","shared","ucrt","winrt","cppwinrt") |
-            ForEach-Object {
-              Join-Path $sdkRoot $_
-            } |
-            Where-Object {
-              Test-Path $_
-            }
-
-          $includeEntries = @()
-
-          if ($env:INCLUDE) {
-            $includeEntries += $env:INCLUDE -split ';'
-          }
-
-          if ($env:VCToolsInstallDir) {
-            $includeEntries += Join-Path $env:VCToolsInstallDir "include"
-          }
-
-          $includeEntries += $sdkIncludes
-
-          $includeEntries = @(
-            $includeEntries |
-            Where-Object {
-              $_ -and (Test-Path $_)
-            } |
-            Select-Object -Unique
-          )
-
-          $env:INCLUDE = $includeEntries -join ";"
-
-          Write-Host "Windows SDK version: $($latest.Name)"
-          Write-Host "Windows SDK INCLUDE configured."
-
-          $clangCmake = $clang -replace '\\','/'
-          $lldCmake = $lld -replace '\\','/'
-          $rcCmake = $rc -replace '\\','/'
-          $nmakeCmake = $nmake -replace '\\','/'
-
-          $triplet = @'
-          set(VCPKG_TARGET_ARCHITECTURE x64)
-          set(VCPKG_CRT_LINKAGE dynamic)
-          set(VCPKG_LIBRARY_LINKAGE dynamic)
-          set(VCPKG_BUILD_TYPE release)
-          set(VCPKG_CHAINLOAD_TOOLCHAIN_FILE "${CMAKE_CURRENT_LIST_DIR}/../toolchains/clang-cl-v3.cmake")
-          set(VCPKG_C_FLAGS "/clang:-march=x86-64-v3")
-          set(VCPKG_CXX_FLAGS "/clang:-march=x86-64-v3")
-          set(VCPKG_C_FLAGS_RELEASE "/clang:-march=x86-64-v3")
-          set(VCPKG_CXX_FLAGS_RELEASE "/clang:-march=x86-64-v3")
-          set(VCPKG_ENV_PASSTHROUGH CC CXX CFLAGS CXXFLAGS RUSTFLAGS RC WINDOWS_RC RC_DIR INCLUDE NMAKE_EXE MSBUILD_EXE)
-          '@
-
-          Set-Content (Join-Path $triplets "x64-windows-v3.cmake") $triplet -Encoding utf8
-
-          $toolchain = @'
-          set(_clang [==[__CLANG__]==])
-          set(_lld [==[__LLD__]==])
-          set(_rc [==[__RC__]==])
-          set(_nmake [==[__NMAKE__]==])
-
-          foreach(_tool IN ITEMS "${_clang}" "${_lld}" "${_rc}" "${_nmake}")
-              if(NOT EXISTS "${_tool}")
-                  message(FATAL_ERROR "Required tool missing: ${_tool}")
-              endif()
-          endforeach()
-
-          set(CMAKE_C_COMPILER "${_clang}" CACHE FILEPATH "" FORCE)
-          set(CMAKE_CXX_COMPILER "${_clang}" CACHE FILEPATH "" FORCE)
-          set(CMAKE_LINKER "${_lld}" CACHE FILEPATH "" FORCE)
-          set(CMAKE_RC_COMPILER "${_rc}" CACHE FILEPATH "" FORCE)
-          set(NMAKE "${_nmake}" CACHE FILEPATH "MSVC NMAKE executable" FORCE)
-
-          set(CMAKE_C_FLAGS_INIT "/clang:-march=x86-64-v3")
-          set(CMAKE_CXX_FLAGS_INIT "/clang:-march=x86-64-v3")
-          set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "" FORCE)
-          '@
-
-          $toolchain = $toolchain.Replace("__CLANG__",$clangCmake)
-          $toolchain = $toolchain.Replace("__LLD__",$lldCmake)
-          $toolchain = $toolchain.Replace("__RC__",$rcCmake)
-          $toolchain = $toolchain.Replace("__NMAKE__",$nmakeCmake)
-
-          $toolchainPath = Join-Path $toolchains "clang-cl-v3.cmake"
-
-          Set-Content $toolchainPath $toolchain -Encoding utf8
-
-          @(
-            "VCPKG_OVERLAY_TRIPLETS=$triplets"
-            "VCPKG_OVERLAY_PORTS="
-          ) | Add-Content $env:GITHUB_ENV
-
-      - name: Verify resource compiler environment
+          "VCPKG_OVERLAY_PORTS=$overlayRoot" >> $env:GITHUB_ENV
+          Write-Host "dav1d overlay created."
+      - name: Create vcpkg release triplet
         run: |
           $ErrorActionPreference = "Stop"
-
-          if ([string]::IsNullOrWhiteSpace($env:RC)) {
-            throw "RC environment variable is missing"
-          }
-
-          if (!(Test-Path $env:RC -PathType Leaf)) {
-            throw "RC executable missing: $env:RC"
-          }
-
-          $rcDir = Split-Path $env:RC -Parent
-
-          if ($env:PATH -notlike "*$rcDir*") {
-            $env:PATH = "$rcDir;$env:PATH"
-          }
-
-          $resolved = Get-Command rc.exe -ErrorAction SilentlyContinue
-
-          if (!$resolved) {
-            throw "rc.exe is not available in PATH"
-          }
-
-          Write-Host "RC=$env:RC"
-          Write-Host "Resolved RC=$($resolved.Source)"
-
-          & $env:RC /?
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Windows SDK resource compiler test failed"
-          }
-
-          Write-Host "RC verification successful."
-
-      - name: Verify MSBuild before dependency configuration
+          $triplets = Join-Path $env:BUILD_ROOT "vcpkg-overlays\triplets"
+          New-Item -ItemType Directory -Force -Path $triplets | Out-Null
+          $source = Join-Path $env:VCPKG_ROOT "triplets\x64-windows.cmake"
+          $target = Join-Path $triplets "x64-windows.cmake"
+          Copy-Item $source $target -Force
+          $content = Get-Content $target -Raw
+          if ($content -notmatch "VCPKG_BUILD_TYPE") { Add-Content $target "`nset(VCPKG_BUILD_TYPE release)" }
+          "VCPKG_OVERLAY_TRIPLETS=$triplets" >> $env:GITHUB_ENV
+      - name: Configure Ladybird
         run: |
           $ErrorActionPreference = "Stop"
-
-          if ([string]::IsNullOrWhiteSpace($env:MSBUILD_EXE)) {
-            throw "MSBUILD_EXE environment variable is missing"
-          }
-
-          if (!(Test-Path $env:MSBUILD_EXE -PathType Leaf)) {
-            throw "MSBuild executable does not exist: $env:MSBUILD_EXE"
-          }
-
-          $msbuildDir = Split-Path $env:MSBUILD_EXE -Parent
-
-          if ($env:PATH -notlike "*$msbuildDir*") {
-            $env:PATH = "$msbuildDir;$env:PATH"
-          }
-
-          $resolved = Get-Command MSBuild.exe -ErrorAction SilentlyContinue
-
-          if (!$resolved) {
-            throw "MSBuild.exe cannot be resolved from PATH"
-          }
-
-          Write-Host "MSBUILD_EXE=$env:MSBUILD_EXE"
-          Write-Host "Resolved MSBuild=$($resolved.Source)"
-
-          & $env:MSBUILD_EXE -version -nologo
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "MSBuild execution test failed"
-          }
-
-          Write-Host "MSBuild verification successful."
-
-      - name: Configure Ladybird and build dependencies
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $required = @(
-            $env:NMAKE_EXE
-            $env:MSBUILD_EXE
-            $env:RC
-            $env:WINDOWS_RC
-            $env:LLVM_CLANG_CL
-            $env:LLVM_LLD_LINK
-          )
-
-          foreach ($path in $required) {
-            if (!$path -or !(Test-Path $path -PathType Leaf)) {
-              throw "Required build tool missing: $path"
-            }
-          }
-
-          $env:PATH = "$env:MSBUILD_DIR;$env:RC_DIR;$env:NMAKE_DIR;$env:PATH"
-          $env:RC = $env:WINDOWS_RC
-
-          if (!(Get-Command MSBuild.exe -ErrorAction SilentlyContinue)) {
-            throw "MSBuild is not in PATH before CMake configuration"
-          }
-
-          if (!(Get-Command rc.exe -ErrorAction SilentlyContinue)) {
-            throw "rc.exe is not in PATH before CMake configuration"
-          }
-
-          Write-Host "MSBuild=$env:MSBUILD_EXE"
-          Write-Host "RC=$env:RC"
-          Write-Host "NMAKE=$env:NMAKE_EXE"
-
           Set-Location $env:BUILD_ROOT
-
           $build = "ladybird\Build\release"
-
-          if (Test-Path $build) {
-            Remove-Item $build -Recurse -Force
-          }
-
-          Remove-Item Env:VCPKG_FORCE_SYSTEM_BINARIES -ErrorAction SilentlyContinue
-
+          if (Test-Path $build) { Remove-Item $build -Recurse -Force }
           $clang = $env:LLVM_CLANG_CL
           $lld = $env:LLVM_LLD_LINK
-          $ninjaExe = $env:NINJA_EXE
-
           cmake -S ladybird -B $build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DBUILD_TESTING=OFF `
@@ -939,324 +326,413 @@ jobs:
             "-DCMAKE_C_COMPILER=$clang" `
             "-DCMAKE_CXX_COMPILER=$clang" `
             "-DCMAKE_LINKER=$lld" `
-            "-DCMAKE_RC_COMPILER=$env:WINDOWS_RC" `
-            "-DCMAKE_MAKE_PROGRAM=$ninjaExe" `
+            "-DCMAKE_MAKE_PROGRAM=ninja" `
             -DCMAKE_C_FLAGS="/clang:-march=x86-64-v3" `
             -DCMAKE_CXX_FLAGS="/clang:-march=x86-64-v3" `
             "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET=x64-windows-v3 `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
             -DVCPKG_HOST_TRIPLET=x64-windows `
             "-DVCPKG_OVERLAY_TRIPLETS=$env:VCPKG_OVERLAY_TRIPLETS" `
+            "-DVCPKG_OVERLAY_PORTS=$env:VCPKG_OVERLAY_PORTS" `
             -DVCPKG_MANIFEST_MODE=ON `
             -DVCPKG_MANIFEST_INSTALL=ON `
-            -DVCPKG_BINARY_SOURCES=clear `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
-
           if ($LASTEXITCODE -ne 0) {
-            Write-Host "========== VCPKG FAILURE DIAGNOSTICS =========="
-
-            $logRoot = Join-Path $env:VCPKG_ROOT "buildtrees"
-
-            if (Test-Path $logRoot) {
-              Get-ChildItem $logRoot -Recurse -File |
-                Where-Object {
-                  $_.Extension -eq ".log" -or
-                  $_.Name -match '(out|err)\.log$'
-                } |
-                Sort-Object LastWriteTime -Descending |
-                Select-Object -First 50 |
-                ForEach-Object {
-                  Write-Host "========== $($_.FullName) =========="
-                  Get-Content $_.FullName -Tail 120 -ErrorAction Continue
-                }
+            foreach ($log in @(
+              "$env:VCPKG_ROOT\buildtrees\dav1d\package-x64-windows-rel-out.log",
+              "$env:VCPKG_ROOT\buildtrees\dav1d\meson-x64-windows-rel-out.log",
+              "$env:BUILD_ROOT\ladybird\Build\release\vcpkg-manifest-install.log"
+            )) {
+              if (Test-Path $log) { Write-Host "===== $log ====="; Get-Content $log -Tail 150 }
             }
-
-            $manifestLog = Join-Path $env:BUILD_ROOT "ladybird\Build\release\vcpkg-manifest-install.log"
-
-            if (Test-Path $manifestLog) {
-              Get-Content $manifestLog -Tail 300
-            }
-
-            throw "CMake configure or vcpkg dependency build failed"
+            throw "CMake configuration failed"
           }
-
-      - name: Build Ladybird
+          $cacheFile = Join-Path $build "CMakeCache.txt"
+          if (!(Test-Path $cacheFile)) { throw "CMakeCache.txt missing" }
+          $cache = Get-Content $cacheFile -Raw
+          function Get-CacheValue {
+            param([string]$Key)
+            $pattern = "(?m)^" + [regex]::Escape($Key) + ":[^=]*=(.*)$"
+            $match = [regex]::Match($cache, $pattern)
+            if ($match.Success) { return $match.Groups[1].Value.Trim() }
+            return $null
+          }
+          $actualC = Get-CacheValue "CMAKE_C_COMPILER"
+          $actualCXX = Get-CacheValue "CMAKE_CXX_COMPILER"
+          if (!$actualC -or !$actualCXX) { throw "CMake compiler entries missing" }
+          if ([IO.Path]::GetFullPath($actualC) -ne [IO.Path]::GetFullPath($clang)) { throw "CMake C compiler does not match pinned Clang" }
+          if ([IO.Path]::GetFullPath($actualCXX) -ne [IO.Path]::GetFullPath($clang)) { throw "CMake CXX compiler does not match pinned Clang" }
+          $version = (& $actualC --version | Out-String)
+          if ($version -notmatch "23\.1\.6") { throw "Unexpected CMake compiler version" }
+          if ((Get-CacheValue "LADYBIRD_BASELINE_CPU_TARGET") -ne "OFF") { throw "LADYBIRD_BASELINE_CPU_TARGET must be OFF" }
+          Write-Host "CMake configuration completed."
+          Write-Host "Compiler: $actualC"
+          Write-Host "LLVM version: 23.1.6"
+      - name: Verify x86-64-v3 compile commands
         run: |
           $ErrorActionPreference = "Stop"
-
-          Set-Location $env:BUILD_ROOT
-
-          $env:PATH = "$env:MSBUILD_DIR;$env:RC_DIR;$env:NMAKE_DIR;$env:PATH"
-          $env:RC = $env:WINDOWS_RC
-
-          if (!(Get-Command MSBuild.exe -ErrorAction SilentlyContinue)) {
-            throw "MSBuild missing during Ladybird build"
+          $file = Join-Path $env:BUILD_ROOT "ladybird\Build\release\compile_commands.json"
+          if (!(Test-Path $file)) { throw "compile_commands.json not found" }
+          $entries = @(Get-Content $file -Raw | ConvertFrom-Json)
+          if ($entries.Count -eq 0) { throw "compile_commands.json is empty" }
+          $bad = @()
+          $missing = @()
+          foreach ($entry in $entries) {
+            $command = [string]$entry.command
+            if ([string]::IsNullOrWhiteSpace($command) -and $entry.arguments) { $command = $entry.arguments -join " " }
+            if ($command -match '(?i)(?:/clang:)?-march=(native|x86-64-v2)(?:\s|$)') { $bad += $entry.file }
+            if ($entry.file -match '\.(c|cc|cpp|cxx)$' -and $command -notmatch '(?i)(?:/clang:)?-march=x86-64-v3(?:\s|$)') { $missing += $entry.file }
           }
-
-          cmake --build ladybird\Build\release --config Release --parallel 4
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Ladybird build failed"
+          if ($bad.Count -gt 0) {
+            $bad | Select-Object -First 30 | ForEach-Object { Write-Host "Invalid CPU target: $_" }
+            throw "Found -march=native or x86-64-v2"
           }
-
-      - name: Install runtime
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $build = Join-Path $env:BUILD_ROOT "ladybird\Build\release"
-          $prefix = Join-Path $env:BUILD_ROOT "runtime-install"
-
-          if (Test-Path $prefix) {
-            Remove-Item $prefix -Recurse -Force
+          if ($missing.Count -gt 0) {
+            $missing | Select-Object -First 30 | ForEach-Object { Write-Host "Missing x86-64-v3: $_" }
+            throw "Some C/C++ files do not use x86-64-v3"
           }
-
-          New-Item -ItemType Directory -Force -Path $prefix | Out-Null
-
-          cmake --install $build --config Release --prefix $prefix
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Runtime installation failed"
-          }
-
-          $bin = Join-Path $prefix "bin"
-
-          New-Item -ItemType Directory -Force -Path $bin | Out-Null
-
-          $installed = Join-Path $build "vcpkg_installed\x64-windows-v3"
-          $depBin = Join-Path $installed "bin"
-
-          if (Test-Path $depBin) {
-            Get-ChildItem $depBin -File -Filter "*.dll" |
-              ForEach-Object {
-                $dest = Join-Path $bin $_.Name
-
-                if (!(Test-Path $dest)) {
-                  Copy-Item $_.FullName $dest
-                }
-              }
-          }
-
-          $pluginRoots = @(
-            (Join-Path $installed "Qt6\plugins")
-            (Join-Path $installed "plugins")
-          ) | Where-Object { Test-Path $_ }
-
-          $qwindows = $null
-
-          foreach ($root in $pluginRoots) {
-            $qwindows = Get-ChildItem $root -Recurse -File -Filter qwindows.dll |
-              Where-Object { $_.FullName -match '[\\/]platforms[\\/]qwindows\.dll$' } |
-              Select-Object -First 1
-
-            if ($qwindows) {
-              break
-            }
-          }
-
-          if (!$qwindows) {
-            $qwindows = Get-ChildItem $build -Recurse -File -Filter qwindows.dll |
-              Where-Object { $_.FullName -match '[\\/]platforms[\\/]qwindows\.dll$' } |
-              Select-Object -First 1
-          }
-
-          if (!$qwindows) {
-            throw "Qt qwindows.dll not found"
-          }
-
-          $qtRoot = Split-Path $qwindows.Directory.FullName -Parent
-
-          Get-ChildItem $qtRoot -Directory |
-            ForEach-Object {
-              $target = Join-Path $bin $_.Name
-
-              New-Item -ItemType Directory -Force -Path $target | Out-Null
-
-              Get-ChildItem $_.FullName -File -Filter "*.dll" |
-                ForEach-Object {
-                  $dest = Join-Path $target $_.Name
-
-                  if (!(Test-Path $dest)) {
-                    Copy-Item $_.FullName $dest
-                  }
-                }
-            }
-
-          if (!(Test-Path (Join-Path $bin "platforms\qwindows.dll"))) {
-            throw "Qt platform plugin was not staged"
-          }
-
-          $main = Get-ChildItem $build -Recurse -File -Filter Ladybird.exe |
-            Select-Object -First 1
-
-          if (!$main) {
-            $main = Get-ChildItem $build -Recurse -File -Filter "*.exe" |
-              Where-Object { $_.BaseName -ieq "ladybird" } |
-              Select-Object -First 1
-          }
-
-          if (!$main) {
-            throw "Ladybird.exe not found"
-          }
-
-          Copy-Item $main.FullName $bin -Force
-
-          @(
-            "RUNTIME_INSTALL_PREFIX=$prefix"
-            "LADYBIRD_MAIN_EXE=Ladybird.exe"
-          ) | Add-Content $env:GITHUB_ENV
-
-      - name: Remove Qt development tools
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $root = $env:RUNTIME_INSTALL_PREFIX
-
-          $badTools = @(
-            "androiddeployqt.exe"
-            "androiddeployqt6.exe"
-            "androidtestrunner.exe"
-            "qmake.exe"
-            "qmake6.exe"
-            "qtpaths.exe"
-            "qtpaths6.exe"
-            "rcc.exe"
-            "syncqt.exe"
-            "uic.exe"
-            "moc.exe"
-            "wasmdeployqt.exe"
-            "wasmdeployqt6.exe"
-            "windeployqt.exe"
-            "windeployqt6.exe"
-          )
-
-          foreach ($tool in $badTools) {
-            Get-ChildItem $root -Recurse -File -Filter $tool |
-              Remove-Item -Force
-          }
-
-      - name: Verify runtime files
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $root = $env:RUNTIME_INSTALL_PREFIX
-          $bin = Join-Path $root "bin"
-          $exe = Join-Path $bin $env:LADYBIRD_MAIN_EXE
-
-          if (!(Test-Path $exe)) {
-            throw "Ladybird executable missing"
-          }
-
-          if (!(Test-Path (Join-Path $bin "platforms\qwindows.dll"))) {
-            throw "Qt platform plugin missing"
-          }
-
-          $all = @(Get-ChildItem $root -Recurse -File |
-            Where-Object { $_.Extension -in @(".exe",".dll") })
-
-          foreach ($file in $all) {
-            $headers = & dumpbin.exe /HEADERS $file.FullName 2>&1
-
-            if ($LASTEXITCODE -ne 0 -or (($headers | Out-String) -notmatch '8664 machine')) {
-              throw "Non-x64 or unreadable PE file: $($file.FullName)"
-            }
-          }
-
-          Write-Host "Verified $($all.Count) x64 runtime binaries."
-
-      - name: Runtime smoke test
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $root = $env:RUNTIME_INSTALL_PREFIX
-          $bin = Join-Path $root "bin"
-          $exe = Join-Path $bin $env:LADYBIRD_MAIN_EXE
-
-          $env:PATH = "$bin;$env:PATH"
-          $env:QT_PLUGIN_PATH = $bin
-          $env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $bin "platforms"
-
-          $p = Start-Process -FilePath $exe -WorkingDirectory $root -PassThru
-
-          try {
-            Start-Sleep -Seconds 20
-
-            $p.Refresh()
-
-            if ($p.HasExited) {
-              throw "Ladybird exited: $($p.ExitCode)"
-            }
-
-            Write-Host "Ladybird remained running for 20 seconds."
-          }
-          finally {
-            $p.Refresh()
-
-            if (!$p.HasExited) {
-              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-            }
-          }
-
-      - name: Generate build report
+          Write-Host "Verified $($entries.Count) compile commands."
+      - name: Inspect dav1d source patch
         if: always()
         run: |
           $ErrorActionPreference = "Continue"
-
-          $upload = Join-Path $env:GITHUB_WORKSPACE "_upload"
-          New-Item -ItemType Directory -Force -Path $upload | Out-Null
-
-          $prefix = Join-Path $env:BUILD_ROOT "runtime-install"
-          $inventory = Join-Path $upload "PACKAGE-INVENTORY.txt"
-
-          if (Test-Path $prefix) {
-            Get-ChildItem $prefix -Recurse -File |
+          if (!$env:VCPKG_ROOT) { Write-Host "vcpkg has not been initialized."; exit 0 }
+          $sourceRoot = Join-Path $env:VCPKG_ROOT "buildtrees\dav1d\src"
+          if (!(Test-Path $sourceRoot)) { Write-Host "dav1d source directory not found."; exit 0 }
+          $headers = @(Get-ChildItem $sourceRoot -Recurse -File -Filter "stdatomic.h" |
+            Where-Object { $_.FullName -match '[\\/]compat[\\/]msvc[\\/]stdatomic\.h$' })
+          foreach ($header in $headers) {
+            Write-Host "===== $($header.FullName) ====="
+            Get-Content $header.FullName | Select-String "has_include_next|defined\(__clang__\)"
+          }
+      - name: Build Ladybird
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location $env:BUILD_ROOT
+          $version = (& $env:LLVM_CLANG_CL --version | Out-String)
+          if ($version -notmatch "23\.1\.6") { throw "Wrong Clang version before build" }
+          cmake --build ladybird\Build\release --config Release --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw "Ladybird build failed" }
+      - name: Verify build outputs
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location $env:BUILD_ROOT
+          $build = (Resolve-Path "ladybird\Build\release").Path
+          $required = @(
+            "Ladybird.exe",
+            "WebContent.exe",
+            "Compositor.exe",
+            "AudioServer.exe",
+            "MediaServer.exe",
+            "RequestServer.exe",
+            "ImageDecoder.exe",
+            "VideoDecoderServer.exe"
+          )
+          foreach ($name in $required) {
+            $found = Get-ChildItem $build -Recurse -File -Filter $name |
+              Where-Object { $_.FullName -notmatch '[\\/]cargo[\\/]build[\\/]' -and $_.FullName -notmatch '[\\/]debug[\\/]' } |
+              Select-Object -First 1
+            if (!$found) { throw "Required output missing: $name" }
+            Write-Host "Found: $($found.FullName)"
+          }
+      # Runtime package layout:
+      # Ladybird-Windows-x64/bin contains all EXEs and runtime DLLs.
+      # Qt plugin category folders are direct children of bin (no bin/plugins).
+      # ICU DAT, when used, is stored under share/Lagom/icu.
+      - name: Stage runtime package
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location $env:BUILD_ROOT
+          $build = (Resolve-Path "ladybird\Build\release").Path
+          $stage = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
+          $bin = Join-Path $stage "bin"
+          $share = Join-Path $stage "share"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $bin,$share | Out-Null
+          function Copy-UniqueRuntimeFile {
+            param(
+              [Parameter(Mandatory = $true)][string]$Source,
+              [Parameter(Mandatory = $true)][string]$Destination
+            )
+            if (!(Test-Path $Source -PathType Leaf)) { throw "Source file does not exist: $Source" }
+            if (Test-Path $Destination -PathType Leaf) {
+              $sourceHash = (Get-FileHash $Source -Algorithm SHA256).Hash
+              $destinationHash = (Get-FileHash $Destination -Algorithm SHA256).Hash
+              if ($sourceHash -eq $destinationHash) {
+                Write-Host "Identical file already staged: $Destination"
+                return
+              }
+              throw "Runtime filename collision with different contents: $Destination"
+            }
+            Copy-Item $Source $Destination -Force
+          }
+          $excludedExecutables = @(
+            "androiddeployqt.exe","androiddeployqt6.exe","androidtestrunner.exe","bin2c.exe",
+            "cmake_automoc_parser.exe","CMakeCCompilerId.exe","CMakeCXXCompilerId.exe","moc.exe",
+            "qmake.exe","qmake6.exe","qtpaths.exe","qtpaths6.exe","rcc.exe","syncqt.exe","uic.exe",
+            "wasmdeployqt.exe","wasmdeployqt6.exe","windeployqt.exe","windeployqt6.exe","gn.exe"
+          )
+          # All application and helper executables are staged in bin root.
+          Get-ChildItem $build -Recurse -File -Filter "*.exe" |
+            Where-Object {
+              $_.FullName -notmatch '[\\/]cargo[\\/]build[\\/]' -and
+              $_.FullName -notmatch '[\\/]debug[\\/]' -and
+              $_.FullName -notmatch '[\\/]vcpkg_installed[\\/]' -and
+              $_.Name -notin $excludedExecutables
+            } |
+            ForEach-Object {
+              Copy-UniqueRuntimeFile -Source $_.FullName -Destination (Join-Path $bin $_.Name)
+            }
+          if (!(Test-Path (Join-Path $bin "Ladybird.exe") -PathType Leaf)) { throw "Ladybird.exe missing from package" }
+          # FIX: only copy DLLs located directly in Build/release/bin.
+          # Do not recursively flatten Qt category plugins into bin root.
+          $buildBin = Join-Path $build "bin"
+          if (!(Test-Path $buildBin -PathType Container)) { throw "Build bin directory missing: $buildBin" }
+          Get-ChildItem $buildBin -File -Filter "*.dll" |
+            ForEach-Object {
+              Copy-UniqueRuntimeFile -Source $_.FullName -Destination (Join-Path $bin $_.Name)
+            }
+          # Copy vcpkg runtime DLLs from its runtime bin directory.
+          $vcpkgBin = Join-Path $build "vcpkg_installed\x64-windows\bin"
+          if (Test-Path $vcpkgBin -PathType Container) {
+            Get-ChildItem $vcpkgBin -File -Filter "*.dll" |
               ForEach-Object {
-                $relative = $_.FullName.Substring($prefix.Length).TrimStart("\")
+                Copy-UniqueRuntimeFile -Source $_.FullName -Destination (Join-Path $bin $_.Name)
+              }
+          } else {
+            Write-Host "No vcpkg bin directory found at: $vcpkgBin"
+          }
+          # Find qwindows.dll and derive the Qt plugin root.
+          $platformPlugin = Get-ChildItem $build -Recurse -File -Filter "qwindows.dll" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '[\\/]plugins[\\/]platforms[\\/]qwindows\.dll$' } |
+            Sort-Object @{
+              Expression = {
+                if ($_.FullName -match '[\\/]vcpkg_installed[\\/]x64-windows[\\/]') { 0 } else { 1 }
+              }
+            } |
+            Select-Object -First 1
+          if (!$platformPlugin) {
+            Write-Host "Searching for qwindows plugin candidates..."
+            Get-ChildItem $build -Recurse -File -Filter "*.dll" -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -match '^qwindows' } |
+              Select-Object -First 30 -ExpandProperty FullName |
+              ForEach-Object { Write-Host $_ }
+            throw "Qt qwindows.dll was not found under build directory"
+          }
+          $qtPluginRoot = Split-Path $platformPlugin.Directory.FullName -Parent
+          Write-Host "Selected Qt plugin root: $qtPluginRoot"
+          # FIX: all seven categories are direct children of bin.
+          $pluginCategories = @(
+            "platforms",
+            "imageformats",
+            "styles",
+            "tls",
+            "networkinformation",
+            "position",
+            "generic"
+          )
+          foreach ($category in $pluginCategories) {
+            $source = Join-Path $qtPluginRoot $category
+            if (!(Test-Path $source -PathType Container)) {
+              Write-Host "Qt plugin category not found: $category"
+              continue
+            }
+            $target = Join-Path $bin $category
+            New-Item -ItemType Directory -Force -Path $target | Out-Null
+            Get-ChildItem $source -File -Filter "*.dll" |
+              ForEach-Object {
+                Copy-UniqueRuntimeFile -Source $_.FullName -Destination (Join-Path $target $_.Name)
+              }
+          }
+          $requiredPlatformPlugin = Join-Path $bin "platforms\qwindows.dll"
+          if (!(Test-Path $requiredPlatformPlugin -PathType Leaf)) {
+            throw "Qt Windows platform plugin missing after staging: $requiredPlatformPlugin"
+          }
+          # Preserve upstream runtime resources.
+          $sourceShare = Join-Path $build "share"
+          if (Test-Path $sourceShare -PathType Container) {
+            Get-ChildItem $sourceShare -Force |
+              ForEach-Object {
+                Copy-Item $_.FullName (Join-Path $share $_.Name) -Recurse -Force
+              }
+          }
+          # Stage ICU data and export mode to this step and subsequent steps.
+          $cacheFile = Join-Path $build "CMakeCache.txt"
+          if (!(Test-Path $cacheFile)) { throw "CMakeCache.txt missing while staging ICU" }
+          $cache = Get-Content $cacheFile -Raw
+          $match = [regex]::Match($cache, '(?m)^LADYBIRD_ICU_DATA_FILE:[^=]*=(.*)$')
+          $icuData = ""
+          if ($match.Success) { $icuData = $match.Groups[1].Value.Trim() }
+          if ($icuData -and (Test-Path $icuData -PathType Leaf)) {
+            $icuTarget = Join-Path $share "Lagom\icu"
+            New-Item -ItemType Directory -Force -Path $icuTarget | Out-Null
+            $icuName = [IO.Path]::GetFileName($icuData)
+            Copy-Item $icuData (Join-Path $icuTarget $icuName) -Force
+            # FIX: GITHUB_ENV only affects later steps; set current process too.
+            $env:ICU_MODE = "DAT"
+            $env:ICU_DAT_NAME = $icuName
+            "ICU_MODE=DAT" >> $env:GITHUB_ENV
+            "ICU_DAT_NAME=$icuName" >> $env:GITHUB_ENV
+          } else {
+            $icuDlls = @(Get-ChildItem $bin -File -Filter "icudt*.dll")
+            if ($icuDlls.Count -eq 0) { throw "ICU data file or ICU data DLL not found" }
+            $env:ICU_MODE = "DLL"
+            $env:ICU_DAT_NAME = ""
+            "ICU_MODE=DLL" >> $env:GITHUB_ENV
+            "ICU_DAT_NAME=" >> $env:GITHUB_ENV
+          }
+          Write-Host "Runtime package staged."
+          Write-Host "ICU mode: $env:ICU_MODE"
+          Write-Host "Package: $stage"
+      - name: Verify package layout
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
+          $bin = Join-Path $root "bin"
+          $requiredExecutables = @(
+            "Ladybird.exe","WebContent.exe","Compositor.exe","AudioServer.exe",
+            "MediaServer.exe","RequestServer.exe","ImageDecoder.exe","VideoDecoderServer.exe"
+          )
+          foreach ($name in $requiredExecutables) {
+            $path = Join-Path $bin $name
+            if (!(Test-Path $path -PathType Leaf)) { throw "Package executable missing: $name" }
+            Write-Host "Verified executable: $name"
+          }
+          if (!(Test-Path (Join-Path $bin "platforms\qwindows.dll") -PathType Leaf)) {
+            throw "Qt plugin missing: platforms\qwindows.dll"
+          }
+          # Validate the intended category directories, including generic.
+          $pluginCategories = @("platforms","imageformats","styles","tls","networkinformation","position","generic")
+          foreach ($category in $pluginCategories) {
+            $pluginDir = Join-Path $bin $category
+            if (!(Test-Path $pluginDir -PathType Container)) {
+              Write-Host "Qt plugin category absent (may be empty upstream): $category"
+              continue
+            }
+            Get-ChildItem $pluginDir -File -Filter "*.dll" | ForEach-Object {
+              $rootCopy = Join-Path $bin $_.Name
+              if (Test-Path $rootCopy -PathType Leaf) {
+                throw "Qt plugin DLL duplicated in bin root: $($_.Name)"
+              }
+            }
+          }
+          # Ensure no unexpected plugins subdirectory and no CMD launcher.
+          if (Test-Path (Join-Path $bin "plugins")) { throw "Unexpected bin\plugins directory found" }
+          if (Test-Path (Join-Path $root "Start-Ladybird.cmd")) { throw "Unexpected Start-Ladybird.cmd found" }
+          $excludedExecutables = @(
+            "androiddeployqt.exe","androiddeployqt6.exe","androidtestrunner.exe","bin2c.exe",
+            "cmake_automoc_parser.exe","CMakeCCompilerId.exe","CMakeCXXCompilerId.exe","moc.exe",
+            "qmake.exe","qmake6.exe","qtpaths.exe","qtpaths6.exe","rcc.exe","syncqt.exe","uic.exe",
+            "wasmdeployqt.exe","wasmdeployqt6.exe","windeployqt.exe","windeployqt6.exe","gn.exe"
+          )
+          foreach ($name in $excludedExecutables) {
+            if (Test-Path (Join-Path $bin $name)) { throw "Unexpected Qt development tool in package: $name" }
+          }
+          Write-Host "Package layout verified."
+          Write-Host "Qt plugin directories verified."
+      - name: Runtime smoke test
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
+          $bin = Join-Path $root "bin"
+          $exe = Join-Path $bin "Ladybird.exe"
+          if (!(Test-Path $exe -PathType Leaf)) { throw "Ladybird.exe missing before smoke test" }
+          # Remove unrelated inherited Qt/ICU settings before setting package-local paths.
+          Remove-Item Env:QT_PLUGIN_PATH -ErrorAction SilentlyContinue
+          Remove-Item Env:QT_QPA_PLATFORM_PLUGIN_PATH -ErrorAction SilentlyContinue
+          Remove-Item Env:LADYBIRD_ICU_DATA -ErrorAction SilentlyContinue
+          $env:PATH = "$bin;$env:PATH"
+          $env:QT_PLUGIN_PATH = $bin
+          $env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $bin "platforms"
+          if ($env:ICU_MODE -eq "DAT") {
+            $env:LADYBIRD_ICU_DATA = Join-Path $root "share\Lagom\icu\$env:ICU_DAT_NAME"
+          }
+          Write-Host "Starting Ladybird.exe directly..."
+          Write-Host "Executable: $exe"
+          Write-Host "Working directory: $root"
+          Write-Host "Qt plugin path: $env:QT_PLUGIN_PATH"
+          Write-Host "Qt platform plugin path: $env:QT_QPA_PLATFORM_PLUGIN_PATH"
+          Write-Host "ICU mode: $env:ICU_MODE"
+          # Do not wrap the process in cmd.exe: monitor the actual browser process.
+          $process = Start-Process -FilePath $exe -WorkingDirectory $root -PassThru
+          try {
+            Start-Sleep -Seconds 20
+            $process.Refresh()
+            if ($process.HasExited) {
+              throw "Ladybird.exe exited during smoke test with code: $($process.ExitCode)"
+            }
+            Write-Host "Ladybird.exe remained running for 20 seconds."
+          } finally {
+            $process.Refresh()
+            if (!$process.HasExited) {
+              Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+      - name: Generate package inventory
+        if: always()
+        run: |
+          $ErrorActionPreference = "Continue"
+          if (!$env:BUILD_ROOT) { Write-Host "BUILD_ROOT not initialized."; exit 0 }
+          $stage = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
+          $output = Join-Path $env:BUILD_ROOT "dist"
+          $upload = Join-Path $env:GITHUB_WORKSPACE "_upload"
+          New-Item -ItemType Directory -Force -Path $output,$upload | Out-Null
+          if (Test-Path $stage) {
+            Get-ChildItem $stage -Recurse -File |
+              ForEach-Object {
+                $relative = $_.FullName.Substring($stage.Length).TrimStart("\")
                 "$relative`t$($_.Length)"
-              } | Set-Content $inventory
+              } |
+              Set-Content (Join-Path $output "PACKAGE-INVENTORY.txt")
+          } else {
+            "Package staging directory was not created." | Set-Content (Join-Path $output "PACKAGE-INVENTORY.txt")
           }
-          else {
-            "Runtime package not created." | Set-Content $inventory
-          }
-
           @"
           Ladybird Windows x64
           CPU target: x86-64-v3
-          LLVM: $env:LLVM_VERSION
-          Rust flags: $env:RUSTFLAGS
-          Ninja: 1.13.2
-          Ladybird ref: $env:LADYBIRD_REF
+          LLVM version: $env:LLVM_VERSION
+          LLVM compiler: $env:LLVM_CLANG_CL
           Ladybird commit: $env:LADYBIRD_SHA
           vcpkg baseline: $env:VCPKG_BASELINE
-          MSBuild: $env:MSBUILD_EXE
-          "@ | Set-Content (Join-Path $upload "BUILD-INFO.txt")
-
+          ICU mode: $env:ICU_MODE
+          Workflow run: $env:GITHUB_RUN_NUMBER
+          "@ | Set-Content (Join-Path $output "BUILD-INFO.txt")
+          Copy-Item (Join-Path $output "PACKAGE-INVENTORY.txt") $upload -Force
+          Copy-Item (Join-Path $output "BUILD-INFO.txt") $upload -Force
       - name: Create ZIP and SHA256
         if: success()
         run: |
           $ErrorActionPreference = "Stop"
-
-          $upload = Join-Path $env:GITHUB_WORKSPACE "_upload"
-          $prefix = $env:RUNTIME_INSTALL_PREFIX
-
-          $zip = Join-Path $upload "Ladybird-Windows-x64-x86-64-v3.zip"
-
-          Compress-Archive `
-            -Path (Join-Path $prefix "*") `
-            -DestinationPath $zip `
-            -CompressionLevel Optimal
-
+          Set-Location $env:BUILD_ROOT
+          $stage = "dist\Ladybird-Windows-x64"
+          $zip = "dist\Ladybird-Windows-x64.zip"
+          if (!(Test-Path $stage -PathType Container)) { throw "Package directory missing" }
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-
-          "$hash  Ladybird-Windows-x64-x86-64-v3.zip" |
-            Set-Content (Join-Path $upload "SHA256SUMS.txt") -Encoding ascii
-
+          "$hash  Ladybird-Windows-x64.zip" | Set-Content "dist\SHA256SUMS.txt" -Encoding ascii
+          Write-Host "ZIP SHA256: $hash"
+      - name: Prepare upload directory
+        if: success()
+        run: |
+          $ErrorActionPreference = "Stop"
+          $upload = Join-Path $env:GITHUB_WORKSPACE "_upload"
+          New-Item -ItemType Directory -Force -Path $upload | Out-Null
+          foreach ($name in @("Ladybird-Windows-x64.zip","SHA256SUMS.txt","PACKAGE-INVENTORY.txt","BUILD-INFO.txt")) {
+            $source = Join-Path $env:BUILD_ROOT "dist\$name"
+            if (Test-Path $source -PathType Leaf) {
+              Copy-Item $source $upload -Force
+            } elseif ($name -in @("Ladybird-Windows-x64.zip","SHA256SUMS.txt")) {
+              throw "Required upload file missing: $source"
+            }
+          }
       - name: Upload Windows x64 package
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: Ladybird-Windows-x64-x86-64-v3
           path: |
-            _upload/Ladybird-Windows-x64-x86-64-v3.zip
+            _upload/Ladybird-Windows-x64.zip
             _upload/SHA256SUMS.txt
             _upload/BUILD-INFO.txt
           if-no-files-found: error
@@ -1279,11 +755,776 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ladybird-windows-x86-64-v3-${{ github.run_number }}-${{ github.run_attempt }}
-          name: Ladybird Windows x64 Build ${{ github.run_number }}
+          name: Ladybird Windows x64 x86-64-v3 Build ${{ github.run_number }}
           prerelease: true
           generate_release_notes: true
           files: |
-            _upload/Ladybird-Windows-x64-x86-64-v3.zip
+            _upload/Ladybird-Windows-x64.zip
+            _upload/SHA256SUMS.txt
+            _upload/BUILD-INFO.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}name: Build Ladybird Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Ladybird branch, tag, or commit SHA"
+        required: true
+        default: "release/2026.48"
+        type: string
+      publish_release:
+        description: "Publish GitHub pre-release"
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ladybird-windows-x64-v3
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Windows x64 x86-64-v3
+    runs-on: windows-2025
+    timeout-minutes: 360
+
+    env:
+      VCPKG_DISABLE_METRICS: 1
+      VCPKG_DEFAULT_TRIPLET: x64-windows
+      RUSTFLAGS: "-C target-cpu=x86-64-v3"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+      LLVM_VERSION: "23.1.6"
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout packaging repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create short physical build directory
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = Join-Path $env:RUNNER_TEMP "lb"
+          if (Test-Path $root) {
+            Remove-Item $root -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          & robocopy.exe $env:GITHUB_WORKSPACE $root /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /XD .git
+          $rc = $LASTEXITCODE
+          if ($rc -ge 8) { throw "Robocopy failed: $rc" }
+          $tmp = Join-Path $root "tmp"
+          $cache = Join-Path $root ".vcpkg-binary-cache"
+          New-Item -ItemType Directory -Force -Path $tmp,$cache | Out-Null
+          [IO.File]::AppendAllText(
+            $env:GITHUB_ENV,
+            "BUILD_ROOT=$root`nTEMP=$tmp`nTMP=$tmp`nVCPKG_DEFAULT_BINARY_CACHE=$cache`n",
+            [Text.UTF8Encoding]::new($false)
+          )
+          Write-Host "Build root: $root"
+          Write-Host "Robocopy exit code: $rc"
+          $global:LASTEXITCODE = 0
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned LLVM 23.1.6
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = $env:LLVM_VERSION
+          $installer = Join-Path $env:RUNNER_TEMP "LLVM-$version-win64.msi"
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/LLVM-$version-win64.msi"
+          $log = Join-Path $env:RUNNER_TEMP "llvm-install.log"
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          if (!(Test-Path $installer) -or (Get-Item $installer).Length -lt 100MB) {
+            throw "LLVM installer download is missing or unexpectedly small"
+          }
+          $arguments = @("/i", "`"$installer`"", "/qn", "/norestart", "/L*v", "`"$log`"")
+          $process = Start-Process -FilePath "msiexec.exe" -ArgumentList $arguments -Wait -PassThru
+          if ($process.ExitCode -notin @(0, 3010)) {
+            if (Test-Path $log) { Get-Content $log -Tail 150 }
+            throw "LLVM installation failed: $($process.ExitCode)"
+          }
+          $clang = $null
+          foreach ($candidate in @(
+            "C:\Program Files\LLVM\bin\clang-cl.exe",
+            "C:\Program Files (x86)\LLVM\bin\clang-cl.exe",
+            "C:\LLVM\23.1.6\bin\clang-cl.exe",
+            "C:\LLVM\bin\clang-cl.exe"
+          )) {
+            if (Test-Path $candidate) { $clang = $candidate; break }
+          }
+          if (!$clang) {
+            foreach ($root in @("C:\Program Files\LLVM", "C:\Program Files (x86)\LLVM", "C:\LLVM")) {
+              if (Test-Path $root) {
+                $found = Get-ChildItem $root -Filter "clang-cl.exe" -File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                if ($found) { $clang = $found.FullName; break }
+              }
+            }
+          }
+          if (!$clang) {
+            if (Test-Path $log) { Get-Content $log -Tail 150 }
+            throw "clang-cl.exe not found after LLVM installation"
+          }
+          $bin = Split-Path $clang -Parent
+          $llvmRoot = Split-Path $bin -Parent
+          $lld = Join-Path $bin "lld-link.exe"
+          if (!(Test-Path $lld)) { throw "lld-link.exe not found: $lld" }
+          $versionOutput = (& $clang --version | Out-String)
+          Write-Host $versionOutput
+          if ($versionOutput -notmatch "23\.1\.6") { throw "Unexpected LLVM version: $versionOutput" }
+          "LLVM_ROOT=$llvmRoot" >> $env:GITHUB_ENV
+          "LLVM_CLANG_CL=$clang" >> $env:GITHUB_ENV
+          "LLVM_LLD_LINK=$lld" >> $env:GITHUB_ENV
+          "$bin" >> $env:GITHUB_PATH
+          Write-Host "LLVM $version installed and verified."
+      - name: Install remaining build tools
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install ninja cmake git 7zip -y
+          if ($LASTEXITCODE -ne 0) { throw "Build tools installation failed" }
+          cmake --version
+          ninja --version
+          git --version
+      - name: Verify toolchain
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (& $env:LLVM_CLANG_CL --version | Out-String)
+          if ($version -notmatch "23\.1\.6") { throw "Expected LLVM 23.1.6" }
+          & $env:LLVM_LLD_LINK --version
+          if ($LASTEXITCODE -ne 0) { throw "LLD verification failed" }
+          cl
+          rustc -vV
+          cargo --version
+          python --version
+          git config --global core.longpaths true
+          Write-Host "Toolchain verification completed."
+      - name: Checkout Ladybird
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location $env:BUILD_ROOT
+          git clone https://github.com/LadybirdBrowser/ladybird.git ladybird
+          if ($LASTEXITCODE -ne 0) { throw "Ladybird clone failed" }
+          Set-Location ladybird
+          git fetch --tags origin "${{ inputs.ref }}"
+          if ($LASTEXITCODE -ne 0) { throw "Unable to fetch requested Ladybird ref" }
+          git checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { throw "Ladybird checkout failed" }
+          git submodule update --init --recursive
+          if ($LASTEXITCODE -ne 0) { throw "Submodule update failed" }
+          $sha = (git rev-parse HEAD).Trim()
+          "LADYBIRD_SHA=$sha" >> $env:GITHUB_ENV
+          Write-Host "Ladybird commit: $sha"
+      - name: Patch Windows CrashReport warning
+        run: |
+          $ErrorActionPreference = "Stop"
+          $file = Join-Path $env:BUILD_ROOT "ladybird\Libraries\LibWebView\CrashReport.cpp"
+          if (!(Test-Path $file)) { throw "CrashReport.cpp not found" }
+          $source = Get-Content $file -Raw
+          $oldGlobal = 'static DisableSandbox s_disable_sandbox { DisableSandbox::No };'
+          $newGlobal = @'
+          #if !defined(AK_OS_WINDOWS)
+          static DisableSandbox s_disable_sandbox { DisableSandbox::No };
+          #endif
+          '@.Trim()
+          if (!$source.Contains($oldGlobal)) { throw "CrashReport global variable patch anchor not found" }
+          $source = $source.Replace($oldGlobal, $newGlobal)
+          $pattern = '(?s)void CrashReport::set_sandbox_is_disabled\(DisableSandbox disable_sandbox\)\s*\{\s*s_disable_sandbox = disable_sandbox;\s*\}'
+          $replacement = @'
+          void CrashReport::set_sandbox_is_disabled(DisableSandbox disable_sandbox)
+          {
+          #if !defined(AK_OS_WINDOWS)
+              s_disable_sandbox = disable_sandbox;
+          #else
+              (void)disable_sandbox;
+          #endif
+          }
+          '@.Trim()
+          $regex = [regex]::new($pattern)
+          if ($regex.Matches($source).Count -ne 1) { throw "CrashReport function patch anchor not found uniquely" }
+          $source = $regex.Replace($source, $replacement, 1)
+          [IO.File]::WriteAllText($file, $source, [Text.UTF8Encoding]::new($false))
+          $verify = Get-Content $file -Raw
+          if ($verify -notmatch '(?s)#if !defined\(AK_OS_WINDOWS\)\s+static DisableSandbox') {
+            throw "CrashReport patch verification failed"
+          }
+          Write-Host "CrashReport.cpp patched."
+      - name: Patch FontSkia and CPU target
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ladybird = Join-Path $env:BUILD_ROOT "ladybird"
+          $fontFile = Join-Path $ladybird "Services\Compositor\FontSkia.cpp"
+          if (!(Test-Path $fontFile)) { throw "FontSkia.cpp not found" }
+          $fontSource = Get-Content $fontFile -Raw
+          $oldFont = "static bool s_use_test_font_rendering { false };"
+          $newFont = "[[maybe_unused]] static bool s_use_test_font_rendering { false };"
+          if (!$fontSource.Contains($oldFont)) { throw "FontSkia patch anchor not found" }
+          $fontSource = $fontSource.Replace($oldFont, $newFont)
+          [IO.File]::WriteAllText($fontFile, $fontSource, [Text.UTF8Encoding]::new($false))
+          if ((Get-Content $fontFile -Raw) -notmatch '\[\[maybe_unused\]\]\s+static bool s_use_test_font_rendering') {
+            throw "FontSkia patch verification failed"
+          }
+          $cpuFile = Join-Path $ladybird "Meta\CMake\compile_options.cmake"
+          if (!(Test-Path $cpuFile)) { throw "compile_options.cmake not found" }
+          $cpuSource = Get-Content $cpuFile -Raw
+          $oldMarch = "add_cxx_compile_options(-march=native)"
+          $newMarch = "add_cxx_compile_options(-march=x86-64-v3)"
+          $oldRust = "set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=native)"
+          $newRust = "set(RUSTC_TARGET_CPU_FLAGS -Ctarget-cpu=x86-64-v3)"
+          if ([regex]::Matches($cpuSource, [regex]::Escape($oldMarch)).Count -ne 1) { throw "Expected one -march=native entry" }
+          if ([regex]::Matches($cpuSource, [regex]::Escape($oldRust)).Count -ne 1) { throw "Expected one Rust native CPU target entry" }
+          $cpuSource = $cpuSource.Replace($oldMarch, $newMarch).Replace($oldRust, $newRust)
+          [IO.File]::WriteAllText($cpuFile, $cpuSource, [Text.UTF8Encoding]::new($false))
+          $cpuVerify = Get-Content $cpuFile -Raw
+          if ($cpuVerify.Contains($oldMarch) -or $cpuVerify.Contains($oldRust)) { throw "Native CPU target remains" }
+          if (!$cpuVerify.Contains($newMarch) -or !$cpuVerify.Contains($newRust)) { throw "x86-64-v3 CPU patch verification failed" }
+          Write-Host "C++ and Rust CPU targets patched to x86-64-v3."
+      - name: Read upstream vcpkg baseline
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location "$env:BUILD_ROOT\ladybird"
+          $manifest = Get-Content vcpkg.json -Raw | ConvertFrom-Json
+          $baseline = $manifest.'builtin-baseline'
+          if ([string]::IsNullOrWhiteSpace($baseline)) { throw "vcpkg builtin-baseline missing" }
+          "VCPKG_BASELINE=$baseline" >> $env:GITHUB_ENV
+          Write-Host "vcpkg baseline: $baseline"
+      - name: Checkout and bootstrap vcpkg
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location $env:BUILD_ROOT
+          git clone https://github.com/microsoft/vcpkg.git vcpkg
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg clone failed" }
+          Set-Location vcpkg
+          git checkout --detach "$env:VCPKG_BASELINE"
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg baseline checkout failed" }
+          .\bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg bootstrap failed" }
+          $vcpkgRoot = (Get-Location).Path
+          "VCPKG_ROOT=$vcpkgRoot" >> $env:GITHUB_ENV
+          "$vcpkgRoot" >> $env:GITHUB_PATH
+      - name: Create dav1d MSVC overlay
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sourcePort = Join-Path $env:VCPKG_ROOT "ports\dav1d"
+          $overlayRoot = Join-Path $env:BUILD_ROOT "vcpkg-overlays\ports"
+          $overlayPort = Join-Path $overlayRoot "dav1d"
+          if (!(Test-Path "$sourcePort\portfile.cmake")) { throw "Original dav1d portfile not found" }
+          New-Item -ItemType Directory -Force -Path $overlayPort | Out-Null
+          Copy-Item "$sourcePort\*" $overlayPort -Recurse -Force
+          $portfile = Join-Path $overlayPort "portfile.cmake"
+          $content = Get-Content $portfile -Raw
+          $anchor = "    HEAD_REF master`r`n)"
+          if (!$content.Contains($anchor)) { $anchor = "    HEAD_REF master`n)" }
+          if (!$content.Contains($anchor)) { throw "Cannot locate dav1d portfile insertion point" }
+          $patchLines = @(
+            ""
+            "# Local compatibility fix for MSVC preprocessing."
+            'set(_dav1d_stdatomic "${SOURCE_PATH}/include/compat/msvc/stdatomic.h")'
+            'if (EXISTS "${_dav1d_stdatomic}")'
+            '    file(READ "${_dav1d_stdatomic}" _dav1d_stdatomic_content)'
+            '    set(_dav1d_old_condition'
+            '        "#if defined(__clang__) && __has_include_next(<stdatomic.h>)"'
+            '    )'
+            '    set(_dav1d_new_condition'
+            '        "#if defined(__clang__)"'
+            '    )'
+            '    string(FIND "${_dav1d_stdatomic_content}" "${_dav1d_old_condition}" _dav1d_condition_position)'
+            '    if (_dav1d_condition_position EQUAL -1)'
+            '        message(FATAL_ERROR "dav1d stdatomic.h patch anchor not found")'
+            '    endif()'
+            '    string(REPLACE "${_dav1d_old_condition}" "${_dav1d_new_condition}" _dav1d_stdatomic_patched "${_dav1d_stdatomic_content}")'
+            '    file(WRITE "${_dav1d_stdatomic}" "${_dav1d_stdatomic_patched}")'
+            '    message(STATUS "Applied dav1d MSVC stdatomic.h compatibility patch")'
+            'else()'
+            '    message(FATAL_ERROR "dav1d stdatomic.h not found")'
+            'endif()'
+          )
+          $patch = ($patchLines -join "`n") + "`n"
+          $insertAt = $content.IndexOf($anchor) + $anchor.Length
+          $content = $content.Insert($insertAt, "`n" + $patch)
+          Set-Content -Path $portfile -Value $content -Encoding utf8
+          if ((Get-Content $portfile -Raw) -notmatch "Applied dav1d MSVC stdatomic.h compatibility patch") {
+            throw "dav1d overlay patch insertion failed"
+          }
+          "VCPKG_OVERLAY_PORTS=$overlayRoot" >> $env:GITHUB_ENV
+          Write-Host "dav1d overlay created."
+      - name: Create vcpkg release triplet
+        run: |
+          $ErrorActionPreference = "Stop"
+          $triplets = Join-Path $env:BUILD_ROOT "vcpkg-overlays\triplets"
+          New-Item -ItemType Directory -Force -Path $triplets | Out-Null
+          $source = Join-Path $env:VCPKG_ROOT "triplets\x64-windows.cmake"
+          $target = Join-Path $triplets "x64-windows.cmake"
+          Copy-Item $source $target -Force
+          $content = Get-Content $target -Raw
+          if ($content -notmatch "VCPKG_BUILD_TYPE") { Add-Content $target "`nset(VCPKG_BUILD_TYPE release)" }
+          "VCPKG_OVERLAY_TRIPLETS=$triplets" >> $env:GITHUB_ENV
+      - name: Configure Ladybird
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location $env:BUILD_ROOT
+          $build = "ladybird\Build\release"
+          if (Test-Path $build) { Remove-Item $build -Recurse -Force }
+          $clang = $env:LLVM_CLANG_CL
+          $lld = $env:LLVM_LLD_LINK
+          cmake -S ladybird -B $build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DBUILD_TESTING=OFF `
+            -DLADYBIRD_BASELINE_CPU_TARGET=OFF `
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON `
+            "-DCMAKE_C_COMPILER=$clang" `
+            "-DCMAKE_CXX_COMPILER=$clang" `
+            "-DCMAKE_LINKER=$lld" `
+            "-DCMAKE_MAKE_PROGRAM=ninja" `
+            -DCMAKE_C_FLAGS="/clang:-march=x86-64-v3" `
+            -DCMAKE_CXX_FLAGS="/clang:-march=x86-64-v3" `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DVCPKG_HOST_TRIPLET=x64-windows `
+            "-DVCPKG_OVERLAY_TRIPLETS=$env:VCPKG_OVERLAY_TRIPLETS" `
+            "-DVCPKG_OVERLAY_PORTS=$env:VCPKG_OVERLAY_PORTS" `
+            -DVCPKG_MANIFEST_MODE=ON `
+            -DVCPKG_MANIFEST_INSTALL=ON `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
+          if ($LASTEXITCODE -ne 0) {
+            foreach ($log in @(
+              "$env:VCPKG_ROOT\buildtrees\dav1d\package-x64-windows-rel-out.log",
+              "$env:VCPKG_ROOT\buildtrees\dav1d\meson-x64-windows-rel-out.log",
+              "$env:BUILD_ROOT\ladybird\Build\release\vcpkg-manifest-install.log"
+            )) {
+              if (Test-Path $log) { Write-Host "===== $log ====="; Get-Content $log -Tail 150 }
+            }
+            throw "CMake configuration failed"
+          }
+          $cacheFile = Join-Path $build "CMakeCache.txt"
+          if (!(Test-Path $cacheFile)) { throw "CMakeCache.txt missing" }
+          $cache = Get-Content $cacheFile -Raw
+          function Get-CacheValue {
+            param([string]$Key)
+            $pattern = "(?m)^" + [regex]::Escape($Key) + ":[^=]*=(.*)$"
+            $match = [regex]::Match($cache, $pattern)
+            if ($match.Success) { return $match.Groups[1].Value.Trim() }
+            return $null
+          }
+          $actualC = Get-CacheValue "CMAKE_C_COMPILER"
+          $actualCXX = Get-CacheValue "CMAKE_CXX_COMPILER"
+          if (!$actualC -or !$actualCXX) { throw "CMake compiler entries missing" }
+          if ([IO.Path]::GetFullPath($actualC) -ne [IO.Path]::GetFullPath($clang)) { throw "CMake C compiler does not match pinned Clang" }
+          if ([IO.Path]::GetFullPath($actualCXX) -ne [IO.Path]::GetFullPath($clang)) { throw "CMake CXX compiler does not match pinned Clang" }
+          $version = (& $actualC --version | Out-String)
+          if ($version -notmatch "23\.1\.6") { throw "Unexpected CMake compiler version" }
+          if ((Get-CacheValue "LADYBIRD_BASELINE_CPU_TARGET") -ne "OFF") { throw "LADYBIRD_BASELINE_CPU_TARGET must be OFF" }
+          Write-Host "CMake configuration completed."
+          Write-Host "Compiler: $actualC"
+          Write-Host "LLVM version: 23.1.6"
+      - name: Verify x86-64-v3 compile commands
+        run: |
+          $ErrorActionPreference = "Stop"
+          $file = Join-Path $env:BUILD_ROOT "ladybird\Build\release\compile_commands.json"
+          if (!(Test-Path $file)) { throw "compile_commands.json not found" }
+          $entries = @(Get-Content $file -Raw | ConvertFrom-Json)
+          if ($entries.Count -eq 0) { throw "compile_commands.json is empty" }
+          $bad = @()
+          $missing = @()
+          foreach ($entry in $entries) {
+            $command = [string]$entry.command
+            if ([string]::IsNullOrWhiteSpace($command) -and $entry.arguments) { $command = $entry.arguments -join " " }
+            if ($command -match '(?i)(?:/clang:)?-march=(native|x86-64-v2)(?:\s|$)') { $bad += $entry.file }
+            if ($entry.file -match '\.(c|cc|cpp|cxx)$' -and $command -notmatch '(?i)(?:/clang:)?-march=x86-64-v3(?:\s|$)') { $missing += $entry.file }
+          }
+          if ($bad.Count -gt 0) {
+            $bad | Select-Object -First 30 | ForEach-Object { Write-Host "Invalid CPU target: $_" }
+            throw "Found -march=native or x86-64-v2"
+          }
+          if ($missing.Count -gt 0) {
+            $missing | Select-Object -First 30 | ForEach-Object { Write-Host "Missing x86-64-v3: $_" }
+            throw "Some C/C++ files do not use x86-64-v3"
+          }
+          Write-Host "Verified $($entries.Count) compile commands."
+      - name: Inspect dav1d source patch
+        if: always()
+        run: |
+          $ErrorActionPreference = "Continue"
+          if (!$env:VCPKG_ROOT) { Write-Host "vcpkg has not been initialized."; exit 0 }
+          $sourceRoot = Join-Path $env:VCPKG_ROOT "buildtrees\dav1d\src"
+          if (!(Test-Path $sourceRoot)) { Write-Host "dav1d source directory not found."; exit 0 }
+          $headers = @(Get-ChildItem $sourceRoot -Recurse -File -Filter "stdatomic.h" |
+            Where-Object { $_.FullName -match '[\\/]compat[\\/]msvc[\\/]stdatomic\.h$' })
+          foreach ($header in $headers) {
+            Write-Host "===== $($header.FullName) ====="
+            Get-Content $header.FullName | Select-String "has_include_next|defined\(__clang__\)"
+          }
+      - name: Build Ladybird
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location $env:BUILD_ROOT
+          $version = (& $env:LLVM_CLANG_CL --version | Out-String)
+          if ($version -notmatch "23\.1\.6") { throw "Wrong Clang version before build" }
+          cmake --build ladybird\Build\release --config Release --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw "Ladybird build failed" }
+      - name: Verify build outputs
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location $env:BUILD_ROOT
+          $build = (Resolve-Path "ladybird\Build\release").Path
+          $required = @(
+            "Ladybird.exe",
+            "WebContent.exe",
+            "Compositor.exe",
+            "AudioServer.exe",
+            "MediaServer.exe",
+            "RequestServer.exe",
+            "ImageDecoder.exe",
+            "VideoDecoderServer.exe"
+          )
+          foreach ($name in $required) {
+            $found = Get-ChildItem $build -Recurse -File -Filter $name |
+              Where-Object { $_.FullName -notmatch '[\\/]cargo[\\/]build[\\/]' -and $_.FullName -notmatch '[\\/]debug[\\/]' } |
+              Select-Object -First 1
+            if (!$found) { throw "Required output missing: $name" }
+            Write-Host "Found: $($found.FullName)"
+          }
+      # Runtime package layout:
+      # Ladybird-Windows-x64/bin contains all EXEs and runtime DLLs.
+      # Qt plugin category folders are direct children of bin (no bin/plugins).
+      # ICU DAT, when used, is stored under share/Lagom/icu.
+      - name: Stage runtime package
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location $env:BUILD_ROOT
+          $build = (Resolve-Path "ladybird\Build\release").Path
+          $stage = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
+          $bin = Join-Path $stage "bin"
+          $share = Join-Path $stage "share"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $bin,$share | Out-Null
+          function Copy-UniqueRuntimeFile {
+            param(
+              [Parameter(Mandatory = $true)][string]$Source,
+              [Parameter(Mandatory = $true)][string]$Destination
+            )
+            if (!(Test-Path $Source -PathType Leaf)) { throw "Source file does not exist: $Source" }
+            if (Test-Path $Destination -PathType Leaf) {
+              $sourceHash = (Get-FileHash $Source -Algorithm SHA256).Hash
+              $destinationHash = (Get-FileHash $Destination -Algorithm SHA256).Hash
+              if ($sourceHash -eq $destinationHash) {
+                Write-Host "Identical file already staged: $Destination"
+                return
+              }
+              throw "Runtime filename collision with different contents: $Destination"
+            }
+            Copy-Item $Source $Destination -Force
+          }
+          $excludedExecutables = @(
+            "androiddeployqt.exe","androiddeployqt6.exe","androidtestrunner.exe","bin2c.exe",
+            "cmake_automoc_parser.exe","CMakeCCompilerId.exe","CMakeCXXCompilerId.exe","moc.exe",
+            "qmake.exe","qmake6.exe","qtpaths.exe","qtpaths6.exe","rcc.exe","syncqt.exe","uic.exe",
+            "wasmdeployqt.exe","wasmdeployqt6.exe","windeployqt.exe","windeployqt6.exe","gn.exe"
+          )
+          # All application and helper executables are staged in bin root.
+          Get-ChildItem $build -Recurse -File -Filter "*.exe" |
+            Where-Object {
+              $_.FullName -notmatch '[\\/]cargo[\\/]build[\\/]' -and
+              $_.FullName -notmatch '[\\/]debug[\\/]' -and
+              $_.FullName -notmatch '[\\/]vcpkg_installed[\\/]' -and
+              $_.Name -notin $excludedExecutables
+            } |
+            ForEach-Object {
+              Copy-UniqueRuntimeFile -Source $_.FullName -Destination (Join-Path $bin $_.Name)
+            }
+          if (!(Test-Path (Join-Path $bin "Ladybird.exe") -PathType Leaf)) { throw "Ladybird.exe missing from package" }
+          # FIX: only copy DLLs located directly in Build/release/bin.
+          # Do not recursively flatten Qt category plugins into bin root.
+          $buildBin = Join-Path $build "bin"
+          if (!(Test-Path $buildBin -PathType Container)) { throw "Build bin directory missing: $buildBin" }
+          Get-ChildItem $buildBin -File -Filter "*.dll" |
+            ForEach-Object {
+              Copy-UniqueRuntimeFile -Source $_.FullName -Destination (Join-Path $bin $_.Name)
+            }
+          # Copy vcpkg runtime DLLs from its runtime bin directory.
+          $vcpkgBin = Join-Path $build "vcpkg_installed\x64-windows\bin"
+          if (Test-Path $vcpkgBin -PathType Container) {
+            Get-ChildItem $vcpkgBin -File -Filter "*.dll" |
+              ForEach-Object {
+                Copy-UniqueRuntimeFile -Source $_.FullName -Destination (Join-Path $bin $_.Name)
+              }
+          } else {
+            Write-Host "No vcpkg bin directory found at: $vcpkgBin"
+          }
+          # Find qwindows.dll and derive the Qt plugin root.
+          $platformPlugin = Get-ChildItem $build -Recurse -File -Filter "qwindows.dll" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '[\\/]plugins[\\/]platforms[\\/]qwindows\.dll$' } |
+            Sort-Object @{
+              Expression = {
+                if ($_.FullName -match '[\\/]vcpkg_installed[\\/]x64-windows[\\/]') { 0 } else { 1 }
+              }
+            } |
+            Select-Object -First 1
+          if (!$platformPlugin) {
+            Write-Host "Searching for qwindows plugin candidates..."
+            Get-ChildItem $build -Recurse -File -Filter "*.dll" -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -match '^qwindows' } |
+              Select-Object -First 30 -ExpandProperty FullName |
+              ForEach-Object { Write-Host $_ }
+            throw "Qt qwindows.dll was not found under build directory"
+          }
+          $qtPluginRoot = Split-Path $platformPlugin.Directory.FullName -Parent
+          Write-Host "Selected Qt plugin root: $qtPluginRoot"
+          # FIX: all seven categories are direct children of bin.
+          $pluginCategories = @(
+            "platforms",
+            "imageformats",
+            "styles",
+            "tls",
+            "networkinformation",
+            "position",
+            "generic"
+          )
+          foreach ($category in $pluginCategories) {
+            $source = Join-Path $qtPluginRoot $category
+            if (!(Test-Path $source -PathType Container)) {
+              Write-Host "Qt plugin category not found: $category"
+              continue
+            }
+            $target = Join-Path $bin $category
+            New-Item -ItemType Directory -Force -Path $target | Out-Null
+            Get-ChildItem $source -File -Filter "*.dll" |
+              ForEach-Object {
+                Copy-UniqueRuntimeFile -Source $_.FullName -Destination (Join-Path $target $_.Name)
+              }
+          }
+          $requiredPlatformPlugin = Join-Path $bin "platforms\qwindows.dll"
+          if (!(Test-Path $requiredPlatformPlugin -PathType Leaf)) {
+            throw "Qt Windows platform plugin missing after staging: $requiredPlatformPlugin"
+          }
+          # Preserve upstream runtime resources.
+          $sourceShare = Join-Path $build "share"
+          if (Test-Path $sourceShare -PathType Container) {
+            Get-ChildItem $sourceShare -Force |
+              ForEach-Object {
+                Copy-Item $_.FullName (Join-Path $share $_.Name) -Recurse -Force
+              }
+          }
+          # Stage ICU data and export mode to this step and subsequent steps.
+          $cacheFile = Join-Path $build "CMakeCache.txt"
+          if (!(Test-Path $cacheFile)) { throw "CMakeCache.txt missing while staging ICU" }
+          $cache = Get-Content $cacheFile -Raw
+          $match = [regex]::Match($cache, '(?m)^LADYBIRD_ICU_DATA_FILE:[^=]*=(.*)$')
+          $icuData = ""
+          if ($match.Success) { $icuData = $match.Groups[1].Value.Trim() }
+          if ($icuData -and (Test-Path $icuData -PathType Leaf)) {
+            $icuTarget = Join-Path $share "Lagom\icu"
+            New-Item -ItemType Directory -Force -Path $icuTarget | Out-Null
+            $icuName = [IO.Path]::GetFileName($icuData)
+            Copy-Item $icuData (Join-Path $icuTarget $icuName) -Force
+            # FIX: GITHUB_ENV only affects later steps; set current process too.
+            $env:ICU_MODE = "DAT"
+            $env:ICU_DAT_NAME = $icuName
+            "ICU_MODE=DAT" >> $env:GITHUB_ENV
+            "ICU_DAT_NAME=$icuName" >> $env:GITHUB_ENV
+          } else {
+            $icuDlls = @(Get-ChildItem $bin -File -Filter "icudt*.dll")
+            if ($icuDlls.Count -eq 0) { throw "ICU data file or ICU data DLL not found" }
+            $env:ICU_MODE = "DLL"
+            $env:ICU_DAT_NAME = ""
+            "ICU_MODE=DLL" >> $env:GITHUB_ENV
+            "ICU_DAT_NAME=" >> $env:GITHUB_ENV
+          }
+          Write-Host "Runtime package staged."
+          Write-Host "ICU mode: $env:ICU_MODE"
+          Write-Host "Package: $stage"
+      - name: Verify package layout
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
+          $bin = Join-Path $root "bin"
+          $requiredExecutables = @(
+            "Ladybird.exe","WebContent.exe","Compositor.exe","AudioServer.exe",
+            "MediaServer.exe","RequestServer.exe","ImageDecoder.exe","VideoDecoderServer.exe"
+          )
+          foreach ($name in $requiredExecutables) {
+            $path = Join-Path $bin $name
+            if (!(Test-Path $path -PathType Leaf)) { throw "Package executable missing: $name" }
+            Write-Host "Verified executable: $name"
+          }
+          if (!(Test-Path (Join-Path $bin "platforms\qwindows.dll") -PathType Leaf)) {
+            throw "Qt plugin missing: platforms\qwindows.dll"
+          }
+          # Validate the intended category directories, including generic.
+          $pluginCategories = @("platforms","imageformats","styles","tls","networkinformation","position","generic")
+          foreach ($category in $pluginCategories) {
+            $pluginDir = Join-Path $bin $category
+            if (!(Test-Path $pluginDir -PathType Container)) {
+              Write-Host "Qt plugin category absent (may be empty upstream): $category"
+              continue
+            }
+            Get-ChildItem $pluginDir -File -Filter "*.dll" | ForEach-Object {
+              $rootCopy = Join-Path $bin $_.Name
+              if (Test-Path $rootCopy -PathType Leaf) {
+                throw "Qt plugin DLL duplicated in bin root: $($_.Name)"
+              }
+            }
+          }
+          # Ensure no unexpected plugins subdirectory and no CMD launcher.
+          if (Test-Path (Join-Path $bin "plugins")) { throw "Unexpected bin\plugins directory found" }
+          if (Test-Path (Join-Path $root "Start-Ladybird.cmd")) { throw "Unexpected Start-Ladybird.cmd found" }
+          $excludedExecutables = @(
+            "androiddeployqt.exe","androiddeployqt6.exe","androidtestrunner.exe","bin2c.exe",
+            "cmake_automoc_parser.exe","CMakeCCompilerId.exe","CMakeCXXCompilerId.exe","moc.exe",
+            "qmake.exe","qmake6.exe","qtpaths.exe","qtpaths6.exe","rcc.exe","syncqt.exe","uic.exe",
+            "wasmdeployqt.exe","wasmdeployqt6.exe","windeployqt.exe","windeployqt6.exe","gn.exe"
+          )
+          foreach ($name in $excludedExecutables) {
+            if (Test-Path (Join-Path $bin $name)) { throw "Unexpected Qt development tool in package: $name" }
+          }
+          Write-Host "Package layout verified."
+          Write-Host "Qt plugin directories verified."
+      - name: Runtime smoke test
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
+          $bin = Join-Path $root "bin"
+          $exe = Join-Path $bin "Ladybird.exe"
+          if (!(Test-Path $exe -PathType Leaf)) { throw "Ladybird.exe missing before smoke test" }
+          # Remove unrelated inherited Qt/ICU settings before setting package-local paths.
+          Remove-Item Env:QT_PLUGIN_PATH -ErrorAction SilentlyContinue
+          Remove-Item Env:QT_QPA_PLATFORM_PLUGIN_PATH -ErrorAction SilentlyContinue
+          Remove-Item Env:LADYBIRD_ICU_DATA -ErrorAction SilentlyContinue
+          $env:PATH = "$bin;$env:PATH"
+          $env:QT_PLUGIN_PATH = $bin
+          $env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $bin "platforms"
+          if ($env:ICU_MODE -eq "DAT") {
+            $env:LADYBIRD_ICU_DATA = Join-Path $root "share\Lagom\icu\$env:ICU_DAT_NAME"
+          }
+          Write-Host "Starting Ladybird.exe directly..."
+          Write-Host "Executable: $exe"
+          Write-Host "Working directory: $root"
+          Write-Host "Qt plugin path: $env:QT_PLUGIN_PATH"
+          Write-Host "Qt platform plugin path: $env:QT_QPA_PLATFORM_PLUGIN_PATH"
+          Write-Host "ICU mode: $env:ICU_MODE"
+          # Do not wrap the process in cmd.exe: monitor the actual browser process.
+          $process = Start-Process -FilePath $exe -WorkingDirectory $root -PassThru
+          try {
+            Start-Sleep -Seconds 20
+            $process.Refresh()
+            if ($process.HasExited) {
+              throw "Ladybird.exe exited during smoke test with code: $($process.ExitCode)"
+            }
+            Write-Host "Ladybird.exe remained running for 20 seconds."
+          } finally {
+            $process.Refresh()
+            if (!$process.HasExited) {
+              Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
+      - name: Generate package inventory
+        if: always()
+        run: |
+          $ErrorActionPreference = "Continue"
+          if (!$env:BUILD_ROOT) { Write-Host "BUILD_ROOT not initialized."; exit 0 }
+          $stage = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
+          $output = Join-Path $env:BUILD_ROOT "dist"
+          $upload = Join-Path $env:GITHUB_WORKSPACE "_upload"
+          New-Item -ItemType Directory -Force -Path $output,$upload | Out-Null
+          if (Test-Path $stage) {
+            Get-ChildItem $stage -Recurse -File |
+              ForEach-Object {
+                $relative = $_.FullName.Substring($stage.Length).TrimStart("\")
+                "$relative`t$($_.Length)"
+              } |
+              Set-Content (Join-Path $output "PACKAGE-INVENTORY.txt")
+          } else {
+            "Package staging directory was not created." | Set-Content (Join-Path $output "PACKAGE-INVENTORY.txt")
+          }
+          @"
+          Ladybird Windows x64
+          CPU target: x86-64-v3
+          LLVM version: $env:LLVM_VERSION
+          LLVM compiler: $env:LLVM_CLANG_CL
+          Ladybird commit: $env:LADYBIRD_SHA
+          vcpkg baseline: $env:VCPKG_BASELINE
+          ICU mode: $env:ICU_MODE
+          Workflow run: $env:GITHUB_RUN_NUMBER
+          "@ | Set-Content (Join-Path $output "BUILD-INFO.txt")
+          Copy-Item (Join-Path $output "PACKAGE-INVENTORY.txt") $upload -Force
+          Copy-Item (Join-Path $output "BUILD-INFO.txt") $upload -Force
+      - name: Create ZIP and SHA256
+        if: success()
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location $env:BUILD_ROOT
+          $stage = "dist\Ladybird-Windows-x64"
+          $zip = "dist\Ladybird-Windows-x64.zip"
+          if (!(Test-Path $stage -PathType Container)) { throw "Package directory missing" }
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  Ladybird-Windows-x64.zip" | Set-Content "dist\SHA256SUMS.txt" -Encoding ascii
+          Write-Host "ZIP SHA256: $hash"
+      - name: Prepare upload directory
+        if: success()
+        run: |
+          $ErrorActionPreference = "Stop"
+          $upload = Join-Path $env:GITHUB_WORKSPACE "_upload"
+          New-Item -ItemType Directory -Force -Path $upload | Out-Null
+          foreach ($name in @("Ladybird-Windows-x64.zip","SHA256SUMS.txt","PACKAGE-INVENTORY.txt","BUILD-INFO.txt")) {
+            $source = Join-Path $env:BUILD_ROOT "dist\$name"
+            if (Test-Path $source -PathType Leaf) {
+              Copy-Item $source $upload -Force
+            } elseif ($name -in @("Ladybird-Windows-x64.zip","SHA256SUMS.txt")) {
+              throw "Required upload file missing: $source"
+            }
+          }
+      - name: Upload Windows x64 package
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ladybird-Windows-x64-x86-64-v3
+          path: |
+            _upload/Ladybird-Windows-x64.zip
+            _upload/SHA256SUMS.txt
+            _upload/BUILD-INFO.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload package inventory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ladybird-Windows-package-inventory
+          path: |
+            _upload/PACKAGE-INVENTORY.txt
+            _upload/BUILD-INFO.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish GitHub pre-release
+        if: success() && inputs.publish_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ladybird-windows-x86-64-v3-${{ github.run_number }}-${{ github.run_attempt }}
+          name: Ladybird Windows x64 x86-64-v3 Build ${{ github.run_number }}
+          prerelease: true
+          generate_release_notes: true
+          files: |
+            _upload/Ladybird-Windows-x64.zip
             _upload/SHA256SUMS.txt
             _upload/BUILD-INFO.txt
         env:
