@@ -1,4 +1,3 @@
-
 name: Build Ladybird Windows x64
 
 on:
@@ -99,7 +98,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          choco install ninja cmake git 7zip -y
+          choco install ninja cmake git 7zip -y --no-progress
 
           if ($LASTEXITCODE -ne 0) {
             throw "Build tools installation failed."
@@ -109,11 +108,34 @@ jobs:
           ninja --version
           git --version
 
+          $sevenZip = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
+
+          if (!$sevenZip) {
+            $candidate = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
+
+            if (Test-Path $candidate) {
+              $sevenZip = $candidate
+            }
+          }
+
+          if (!$sevenZip) {
+            throw "7-Zip executable not found."
+          }
+
+          "SEVEN_ZIP=$sevenZip" | Add-Content $env:GITHUB_ENV
+
+          Write-Host "7-Zip: $sevenZip"
+
       # -------------------------------------------------------
-      # 2. Automatically install latest official stable LLVM
+      # 2. Latest official LLVM through Scoop
+      #
+      # Get version and SHA256 from official LLVM GitHub API.
+      # Generate a temporary local Scoop manifest.
+      # Scoop downloads and extracts the official MSI.
+      # No dependency on Scoop Main bucket update timing.
       # -------------------------------------------------------
 
-      - name: Install latest stable LLVM
+      - name: Install latest stable LLVM through Scoop
         run: |
           $ErrorActionPreference = "Stop"
 
@@ -144,50 +166,126 @@ jobs:
 
           $version = $release.tag_name -replace '^llvmorg-',''
 
-          Write-Host "Latest stable LLVM: $version"
+          Write-Host "Latest official stable LLVM: $version"
           Write-Host "Release: $($release.html_url)"
 
           $asset = $release.assets |
             Where-Object {
-              $_.name -match "^LLVM-$([regex]::Escape($version))-win64\.exe$"
+              $_.name -eq "LLVM-$version-win64.msi"
             } |
             Select-Object -First 1
 
           if (!$asset) {
-            throw "Official LLVM Windows x64 installer not found for $version."
+            throw "Official LLVM Windows x64 MSI not found for $version."
           }
 
-          $installer = Join-Path $env:RUNNER_TEMP $asset.name
-          $installRoot = Join-Path $env:RUNNER_TEMP "llvm-$version"
-
-          Invoke-WebRequest `
-            -Uri $asset.browser_download_url `
-            -OutFile $installer
-
-          if (!(Test-Path $installer -PathType Leaf)) {
-            throw "LLVM installer download failed."
+          if ($asset.size -lt 100MB) {
+            throw "LLVM MSI size is unexpectedly small: $($asset.size)"
           }
 
-          if ((Get-Item $installer).Length -lt 100MB) {
-            throw "LLVM installer size is unexpectedly small."
+          if ([string]::IsNullOrWhiteSpace($asset.digest)) {
+            throw "Official LLVM release asset does not provide a SHA256 digest."
           }
 
-          if (Test-Path $installRoot) {
-            Remove-Item $installRoot -Recurse -Force
+          $sha256 = $asset.digest -replace '^sha256:',''
+
+          if ($sha256 -notmatch '^[a-fA-F0-9]{64}$') {
+            throw "Invalid LLVM SHA256 digest: $($asset.digest)"
           }
 
-          New-Item -ItemType Directory -Force -Path $installRoot | Out-Null
+          Write-Host "Official asset: $($asset.name)"
+          Write-Host "Asset size: $($asset.size)"
+          Write-Host "SHA256: $sha256"
 
-          $arguments = "/S /D=`"$installRoot`""
+          # Install Scoop for the current runner user.
+          Set-ExecutionPolicy `
+            -ExecutionPolicy RemoteSigned `
+            -Scope CurrentUser `
+            -Force
 
-          $process = Start-Process `
-            -FilePath $installer `
-            -ArgumentList $arguments `
-            -Wait `
-            -PassThru
+          if (!(Get-Command scoop -ErrorAction SilentlyContinue)) {
+            Invoke-RestMethod -Uri "https://get.scoop.sh" |
+              Invoke-Expression
+          }
 
-          if ($process.ExitCode -ne 0) {
-            throw "LLVM installer returned exit code $($process.ExitCode)."
+          if (!(Get-Command scoop -ErrorAction SilentlyContinue)) {
+            throw "Scoop installation failed."
+          }
+
+          scoop --version
+
+          # Use a temporary local Scoop manifest.
+          # The manifest points directly to the official LLVM MSI.
+          $manifestRoot = Join-Path $env:RUNNER_TEMP "llvm-scoop"
+          $manifestPath = Join-Path $manifestRoot "llvm.json"
+
+          if (Test-Path $manifestRoot) {
+            Remove-Item $manifestRoot -Recurse -Force
+          }
+
+          New-Item -ItemType Directory -Force -Path $manifestRoot | Out-Null
+
+          $sevenZip = $env:SEVEN_ZIP
+
+          $installerScript = @(
+            "& '$sevenZip' x '$fname' '-o$dir' -y"
+            "if (`$LASTEXITCODE -ne 0) { throw '7-Zip failed to extract the official LLVM MSI.' }"
+          )
+
+          $postInstallScript = @(
+            "`$clangFile = Get-ChildItem -LiteralPath `$dir -Filter 'clang.exe' -File -Recurse | Where-Object { `$_.Directory.Name -eq 'bin' } | Select-Object -First 1"
+            "if (!`$clangFile) { throw 'clang.exe was not found after extracting LLVM MSI.' }"
+            "`$llvmRoot = Split-Path `$clangFile.Directory.FullName -Parent"
+            "if ([IO.Path]::GetFullPath(`$llvmRoot) -ne [IO.Path]::GetFullPath(`$dir)) { Get-ChildItem -LiteralPath `$llvmRoot -Force | ForEach-Object { Move-Item -LiteralPath `$_.FullName -Destination `$dir -Force } }"
+            "`$extraRoot = Join-Path `$dir 'Program Files'"
+            "if (Test-Path `$extraRoot) { Remove-Item `$extraRoot -Recurse -Force }"
+            "if (!(Test-Path (Join-Path `$dir 'bin\clang-cl.exe'))) { throw 'clang-cl.exe missing after Scoop installation.' }"
+            "if (!(Test-Path (Join-Path `$dir 'bin\lld-link.exe'))) { throw 'lld-link.exe missing after Scoop installation.' }"
+          )
+
+          $manifest = [ordered]@{
+            version = $version
+            description = "Official LLVM compiler toolchain for Windows x64"
+            homepage = "https://llvm.org/"
+            license = "Apache-2.0 WITH LLVM-exception"
+            url = $asset.browser_download_url
+            hash = $sha256
+            installer = @{
+              script = $installerScript
+            }
+            post_install = $postInstallScript
+            bin = @(
+              "bin\clang.exe"
+              "bin\clang-cl.exe"
+              "bin\lld-link.exe"
+            )
+          }
+
+          $manifest |
+            ConvertTo-Json -Depth 10 |
+            Set-Content -Path $manifestPath -Encoding utf8
+
+          Write-Host "Generated Scoop manifest:"
+          Get-Content $manifestPath
+
+          # Install from the local manifest.
+          scoop install $manifestPath
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Scoop failed to install official LLVM $version."
+          }
+
+          # Locate Scoop's actual installation directory.
+          $scoopRoot = if ($env:SCOOP) {
+            $env:SCOOP
+          } else {
+            Join-Path $HOME "scoop"
+          }
+
+          $installRoot = Join-Path $scoopRoot "apps\llvm\current"
+
+          if (!(Test-Path $installRoot -PathType Container)) {
+            throw "Scoop LLVM installation directory not found: $installRoot"
           }
 
           $bin = Join-Path $installRoot "bin"
@@ -235,7 +333,7 @@ jobs:
 
           $bin | Add-Content $env:GITHUB_PATH
 
-          Write-Host "LLVM $version installed and verified."
+          Write-Host "Official LLVM $version installed and verified through Scoop."
 
       - name: Verify toolchain
         run: |
