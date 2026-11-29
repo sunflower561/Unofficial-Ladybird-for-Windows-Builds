@@ -1,3 +1,4 @@
+
 name: Build Ladybird Windows x64
 
 on:
@@ -78,7 +79,6 @@ jobs:
           ) | Add-Content $env:GITHUB_ENV
 
           Write-Host "Build root: $root"
-
           $global:LASTEXITCODE = 0
 
       - name: Setup MSVC
@@ -98,7 +98,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          choco install ninja cmake git 7zip -y --no-progress
+          choco install ninja cmake git -y --no-progress
 
           if ($LASTEXITCODE -ne 0) {
             throw "Build tools installation failed."
@@ -107,35 +107,21 @@ jobs:
           cmake --version
           ninja --version
           git --version
+          rustc -vV
+          cargo --version
+          python --version
 
-          $sevenZip = (Get-Command 7z.exe -ErrorAction SilentlyContinue).Source
-
-          if (!$sevenZip) {
-            $candidate = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
-
-            if (Test-Path $candidate) {
-              $sevenZip = $candidate
-            }
-          }
-
-          if (!$sevenZip) {
-            throw "7-Zip executable not found."
-          }
-
-          "SEVEN_ZIP=$sevenZip" | Add-Content $env:GITHUB_ENV
-
-          Write-Host "7-Zip: $sevenZip"
+          git config --global core.longpaths true
 
       # -------------------------------------------------------
-      # 2. Latest official LLVM through Scoop
+      # 2. Latest official LLVM
       #
-      # Get version and SHA256 from official LLVM GitHub API.
-      # Generate a temporary local Scoop manifest.
-      # Scoop downloads and extracts the official MSI.
-      # No dependency on Scoop Main bucket update timing.
+      # GitHub API -> official Windows x64 MSI -> SHA256
+      # -> Windows Installer (msiexec).
+      # No Scoop, Chocolatey LLVM package, or 7-Zip.
       # -------------------------------------------------------
 
-      - name: Install latest stable LLVM through Scoop
+      - name: Install latest stable LLVM from official release
         run: |
           $ErrorActionPreference = "Stop"
 
@@ -166,8 +152,8 @@ jobs:
 
           $version = $release.tag_name -replace '^llvmorg-',''
 
-          Write-Host "Latest official stable LLVM: $version"
-          Write-Host "Release: $($release.html_url)"
+          Write-Host "Latest official LLVM: $version"
+          Write-Host "Release URL: $($release.html_url)"
 
           $asset = $release.assets |
             Where-Object {
@@ -176,7 +162,7 @@ jobs:
             Select-Object -First 1
 
           if (!$asset) {
-            throw "Official LLVM Windows x64 MSI not found for $version."
+            throw "Official Windows x64 MSI not found for LLVM $version."
           }
 
           if ($asset.size -lt 100MB) {
@@ -184,108 +170,69 @@ jobs:
           }
 
           if ([string]::IsNullOrWhiteSpace($asset.digest)) {
-            throw "Official LLVM release asset does not provide a SHA256 digest."
+            throw "Official LLVM release does not provide an asset SHA256 digest."
           }
 
-          $sha256 = $asset.digest -replace '^sha256:',''
+          $expectedHash = $asset.digest -replace '^sha256:',''
 
-          if ($sha256 -notmatch '^[a-fA-F0-9]{64}$') {
-            throw "Invalid LLVM SHA256 digest: $($asset.digest)"
+          if ($expectedHash -notmatch '^[a-fA-F0-9]{64}$') {
+            throw "Invalid SHA256 digest: $($asset.digest)"
           }
 
-          Write-Host "Official asset: $($asset.name)"
-          Write-Host "Asset size: $($asset.size)"
-          Write-Host "SHA256: $sha256"
+          $installer = Join-Path $env:RUNNER_TEMP $asset.name
+          $installRoot = Join-Path $env:RUNNER_TEMP "llvm-$version"
+          $msiLog = Join-Path $env:RUNNER_TEMP "llvm-msi-install.log"
 
-          # Install Scoop for the current runner user.
-          Set-ExecutionPolicy `
-            -ExecutionPolicy RemoteSigned `
-            -Scope CurrentUser `
-            -Force
+          Write-Host "Downloading: $($asset.browser_download_url)"
+          Write-Host "Expected SHA256: $expectedHash"
+          Write-Host "Installer path: $installer"
+          Write-Host "Install path: $installRoot"
 
-          if (!(Get-Command scoop -ErrorAction SilentlyContinue)) {
-            Invoke-RestMethod -Uri "https://get.scoop.sh" |
-              Invoke-Expression
-          }
-
-          if (!(Get-Command scoop -ErrorAction SilentlyContinue)) {
-            throw "Scoop installation failed."
-          }
-
-          scoop --version
-
-          # Use a temporary local Scoop manifest.
-          # The manifest points directly to the official LLVM MSI.
-          $manifestRoot = Join-Path $env:RUNNER_TEMP "llvm-scoop"
-          $manifestPath = Join-Path $manifestRoot "llvm.json"
-
-          if (Test-Path $manifestRoot) {
-            Remove-Item $manifestRoot -Recurse -Force
-          }
-
-          New-Item -ItemType Directory -Force -Path $manifestRoot | Out-Null
-
-          $sevenZip = $env:SEVEN_ZIP
-
-          $installerScript = @(
-            "& '$sevenZip' x '$fname' '-o$dir' -y"
-            "if (`$LASTEXITCODE -ne 0) { throw '7-Zip failed to extract the official LLVM MSI.' }"
-          )
-
-          $postInstallScript = @(
-            "`$clangFile = Get-ChildItem -LiteralPath `$dir -Filter 'clang.exe' -File -Recurse | Where-Object { `$_.Directory.Name -eq 'bin' } | Select-Object -First 1"
-            "if (!`$clangFile) { throw 'clang.exe was not found after extracting LLVM MSI.' }"
-            "`$llvmRoot = Split-Path `$clangFile.Directory.FullName -Parent"
-            "if ([IO.Path]::GetFullPath(`$llvmRoot) -ne [IO.Path]::GetFullPath(`$dir)) { Get-ChildItem -LiteralPath `$llvmRoot -Force | ForEach-Object { Move-Item -LiteralPath `$_.FullName -Destination `$dir -Force } }"
-            "`$extraRoot = Join-Path `$dir 'Program Files'"
-            "if (Test-Path `$extraRoot) { Remove-Item `$extraRoot -Recurse -Force }"
-            "if (!(Test-Path (Join-Path `$dir 'bin\clang-cl.exe'))) { throw 'clang-cl.exe missing after Scoop installation.' }"
-            "if (!(Test-Path (Join-Path `$dir 'bin\lld-link.exe'))) { throw 'lld-link.exe missing after Scoop installation.' }"
-          )
-
-          $manifest = [ordered]@{
-            version = $version
-            description = "Official LLVM compiler toolchain for Windows x64"
-            homepage = "https://llvm.org/"
-            license = "Apache-2.0 WITH LLVM-exception"
-            url = $asset.browser_download_url
-            hash = $sha256
-            installer = @{
-              script = $installerScript
+          Invoke-WebRequest `
+            -Uri $asset.browser_download_url `
+            -OutFile $installer `
+            -Headers @{
+              "User-Agent" = "Ladybird-Windows-Build"
             }
-            post_install = $postInstallScript
-            bin = @(
-              "bin\clang.exe"
-              "bin\clang-cl.exe"
-              "bin\lld-link.exe"
-            )
+
+          if (!(Test-Path $installer -PathType Leaf)) {
+            throw "LLVM MSI download failed."
           }
 
-          $manifest |
-            ConvertTo-Json -Depth 10 |
-            Set-Content -Path $manifestPath -Encoding utf8
+          $actualHash = (Get-FileHash $installer -Algorithm SHA256).Hash
 
-          Write-Host "Generated Scoop manifest:"
-          Get-Content $manifestPath
-
-          # Install from the local manifest.
-          scoop install $manifestPath
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Scoop failed to install official LLVM $version."
+          if ($actualHash -ine $expectedHash) {
+            throw "LLVM MSI SHA256 verification failed. Expected $expectedHash, got $actualHash"
           }
 
-          # Locate Scoop's actual installation directory.
-          $scoopRoot = if ($env:SCOOP) {
-            $env:SCOOP
-          } else {
-            Join-Path $HOME "scoop"
-          }
+          Write-Host "LLVM MSI SHA256 verified."
 
-          $installRoot = Join-Path $scoopRoot "apps\llvm\current"
+          New-Item -ItemType Directory -Force -Path $installRoot | Out-Null
 
-          if (!(Test-Path $installRoot -PathType Container)) {
-            throw "Scoop LLVM installation directory not found: $installRoot"
+          $msiArguments = @(
+            "/i"
+            "`"$installer`""
+            "/qn"
+            "/norestart"
+            "INSTALLDIR=`"$installRoot`""
+            "/L*v"
+            "`"$msiLog`""
+          )
+
+          Write-Host "Installing LLVM with Windows Installer..."
+
+          $process = Start-Process `
+            -FilePath "$env:SystemRoot\System32\msiexec.exe" `
+            -ArgumentList $msiArguments `
+            -Wait `
+            -PassThru
+
+          if ($process.ExitCode -notin @(0,3010)) {
+            if (Test-Path $msiLog) {
+              Get-Content $msiLog -Tail 120
+            }
+
+            throw "LLVM MSI installation failed. Exit code: $($process.ExitCode)"
           }
 
           $bin = Join-Path $installRoot "bin"
@@ -294,30 +241,48 @@ jobs:
           $clangCl = Join-Path $bin "clang-cl.exe"
           $lld = Join-Path $bin "lld-link.exe"
 
+          # Some LLVM MSI builds may use the default install directory
+          # if INSTALLDIR is not honored. Locate the actual installation.
+          if (!(Test-Path $clang -PathType Leaf)) {
+            $defaultRoot = Join-Path $env:ProgramFiles "LLVM"
+
+            if (Test-Path (Join-Path $defaultRoot "bin\clang.exe")) {
+              $installRoot = $defaultRoot
+              $bin = Join-Path $installRoot "bin"
+              $clang = Join-Path $bin "clang.exe"
+              $clangCl = Join-Path $bin "clang-cl.exe"
+              $lld = Join-Path $bin "lld-link.exe"
+            }
+          }
+
           foreach ($file in @($clang,$clangCl,$lld)) {
             if (!(Test-Path $file -PathType Leaf)) {
-              throw "Required LLVM executable missing: $file"
+              throw "Required LLVM executable missing after MSI installation: $file"
             }
           }
 
           $clangVersion = (& $clang --version | Out-String)
           $clangClVersion = (& $clangCl --version | Out-String)
 
+          Write-Host "===== clang ====="
           Write-Host $clangVersion
+
+          Write-Host "===== clang-cl ====="
           Write-Host $clangClVersion
 
-          if ($clangVersion -notmatch [regex]::Escape($version)) {
-            throw "clang version verification failed."
-          }
-
-          if ($clangClVersion -notmatch [regex]::Escape($version)) {
-            throw "clang-cl version verification failed."
-          }
-
+          Write-Host "===== lld-link ====="
           & $lld --version
 
           if ($LASTEXITCODE -ne 0) {
             throw "lld-link verification failed."
+          }
+
+          if ($clangVersion -notmatch [regex]::Escape($version)) {
+            throw "clang version mismatch. Expected $version"
+          }
+
+          if ($clangClVersion -notmatch [regex]::Escape($version)) {
+            throw "clang-cl version mismatch. Expected $version"
           }
 
           @(
@@ -333,11 +298,22 @@ jobs:
 
           $bin | Add-Content $env:GITHUB_PATH
 
-          Write-Host "Official LLVM $version installed and verified through Scoop."
+          Write-Host "Official LLVM $version installed and verified."
+          Write-Host "LLVM root: $installRoot"
 
-      - name: Verify toolchain
+      - name: Verify compiler toolchain
         run: |
           $ErrorActionPreference = "Stop"
+
+          foreach ($file in @(
+            $env:LLVM_CLANG,
+            $env:LLVM_CLANG_CL,
+            $env:LLVM_LLD_LINK
+          )) {
+            if (!(Test-Path $file -PathType Leaf)) {
+              throw "LLVM toolchain executable missing: $file"
+            }
+          }
 
           & $env:LLVM_CLANG --version
           if ($LASTEXITCODE -ne 0) {
@@ -351,15 +327,13 @@ jobs:
 
           & $env:LLVM_LLD_LINK --version
           if ($LASTEXITCODE -ne 0) {
-            throw "LLD verification failed."
+            throw "lld-link verification failed."
           }
 
           cl
           rustc -vV
           cargo --version
           python --version
-
-          git config --global core.longpaths true
 
       # -------------------------------------------------------
       # 3. Clone exactly one upstream ref
@@ -405,7 +379,7 @@ jobs:
           Write-Host "Actual commit: $sha"
 
       # -------------------------------------------------------
-      # 4. Existing Windows compatibility patches
+      # 4. Windows compatibility patches
       # -------------------------------------------------------
 
       - name: Patch Windows CrashReport
@@ -600,7 +574,6 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $sourcePort = Join-Path $env:VCPKG_ROOT "ports\dav1d"
-
           $overlayRoot = Join-Path $env:BUILD_ROOT "vcpkg-overlays\ports"
           $overlayPort = Join-Path $overlayRoot "dav1d"
 
@@ -609,11 +582,9 @@ jobs:
           }
 
           New-Item -ItemType Directory -Force -Path $overlayPort | Out-Null
-
           Copy-Item "$sourcePort\*" $overlayPort -Recurse -Force
 
           $portfile = Join-Path $overlayPort "portfile.cmake"
-
           $content = Get-Content $portfile -Raw
 
           $anchor = "    HEAD_REF master`r`n)"
@@ -651,9 +622,7 @@ jobs:
           )
 
           $patch = ($patchLines -join "`n") + "`n"
-
           $insertAt = $content.IndexOf($anchor) + $anchor.Length
-
           $content = $content.Insert($insertAt,"`n" + $patch)
 
           Set-Content -Path $portfile -Value $content -Encoding utf8
@@ -704,9 +673,7 @@ jobs:
           }
 
           $apiQuery = Join-Path $build ".cmake\api\v1\query"
-
           New-Item -ItemType Directory -Force -Path $apiQuery | Out-Null
-
           New-Item -ItemType File -Force -Path (Join-Path $apiQuery "codemodel-v2") | Out-Null
 
           $clang = $env:LLVM_CLANG_CL
@@ -764,9 +731,7 @@ jobs:
             throw "Unable to parse ladybird_helper_processes from selected upstream ref."
           }
 
-          $helperBody = $match.Groups[1].Value
-
-          $helperBody = [regex]::Replace($helperBody,'(?m)#.*$','')
+          $helperBody = [regex]::Replace($match.Groups[1].Value,'(?m)#.*$','')
 
           $helpers = @(
             [regex]::Matches($helperBody,'[A-Za-z_][A-Za-z0-9_]*') |
@@ -790,17 +755,14 @@ jobs:
           }
 
           $indexJson = Get-Content $index.FullName -Raw | ConvertFrom-Json
-
-          $codemodelRef = $indexJson.reply.codemodel-v2
+          $codemodelRef = $indexJson.reply.'codemodel-v2'
 
           if (!$codemodelRef) {
             throw "CMake File API codemodel-v2 response missing."
           }
 
           $codemodelPath = Join-Path $replyDir $codemodelRef.jsonFile
-
           $codemodel = Get-Content $codemodelPath -Raw | ConvertFrom-Json
-
           $configuration = $codemodel.configurations | Select-Object -First 1
 
           $manifest = @()
@@ -815,7 +777,6 @@ jobs:
             }
 
             $targetPath = Join-Path $replyDir $targetRef.jsonFile
-
             $targetJson = Get-Content $targetPath -Raw | ConvertFrom-Json
 
             if ($targetJson.type -ne "EXECUTABLE") {
@@ -859,7 +820,6 @@ jobs:
             param([string]$Key)
 
             $pattern = "(?m)^" + [regex]::Escape($Key) + ":[^=]*=(.*)$"
-
             $result = [regex]::Match($cache,$pattern)
 
             if ($result.Success) {
@@ -947,7 +907,7 @@ jobs:
           Write-Host "Verified $($entries.Count) compile commands."
 
       # -------------------------------------------------------
-      # 7. Build only official runtime targets
+      # 7. Build only runtime targets
       # -------------------------------------------------------
 
       - name: Build Ladybird runtime targets
@@ -957,7 +917,6 @@ jobs:
           Set-Location $env:BUILD_ROOT
 
           $build = "ladybird\Build\release"
-
           $manifestFile = Join-Path $build "ladybird-runtime-targets.json"
 
           if (!(Test-Path $manifestFile)) {
@@ -965,7 +924,6 @@ jobs:
           }
 
           $manifest = @(Get-Content $manifestFile -Raw | ConvertFrom-Json)
-
           $targets = @($manifest | Select-Object -ExpandProperty Target -Unique)
 
           if ($targets -notcontains "ladybird") {
@@ -992,9 +950,7 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $build = Join-Path $env:BUILD_ROOT "ladybird\Build\release"
-
           $manifestFile = Join-Path $build "ladybird-runtime-targets.json"
-
           $manifest = @(Get-Content $manifestFile -Raw | ConvertFrom-Json)
 
           foreach ($item in $manifest) {
@@ -1015,9 +971,7 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $build = Join-Path $env:BUILD_ROOT "ladybird\Build\release"
-
           $stage = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
-
           $bin = Join-Path $stage "bin"
           $share = Join-Path $stage "share"
 
@@ -1051,9 +1005,8 @@ jobs:
             Copy-Item $Source $Destination -Force
           }
 
-          # Copy only the actual CMake executable artifacts.
+          # Copy CMake-discovered executable artifacts.
           $manifestFile = Join-Path $build "ladybird-runtime-targets.json"
-
           $manifest = @(Get-Content $manifestFile -Raw | ConvertFrom-Json)
 
           foreach ($item in $manifest) {
@@ -1072,7 +1025,7 @@ jobs:
 
           "LADYBIRD_EXE_NAME=$($browser.Name)" | Add-Content $env:GITHUB_ENV
 
-          # Copy runtime DLLs from the deployed application directory.
+          # Copy runtime DLLs from the build output.
           $buildBin = Join-Path $build "bin"
 
           if (!(Test-Path $buildBin -PathType Container)) {
@@ -1098,7 +1051,7 @@ jobs:
               }
           }
 
-          # Locate the actual Qt plugin root.
+          # Find actual Qt plugin root from qwindows.dll.
           $platformPlugin = Get-ChildItem $build -Recurse -File -Filter "qwindows.dll" |
             Where-Object {
               $_.FullName -match '[\\/]plugins[\\/]platforms[\\/]qwindows\.dll$'
@@ -1122,8 +1075,6 @@ jobs:
 
           Write-Host "Qt plugin root: $qtPluginRoot"
 
-          # Copy runtime plugin categories dynamically.
-          # Development-only plugin categories are deliberately excluded.
           $excludedPluginCategories = @(
             "designer",
             "qmltooling",
@@ -1174,7 +1125,6 @@ jobs:
 
           # ICU runtime mode.
           $cacheFile = Join-Path $build "CMakeCache.txt"
-
           $cache = Get-Content $cacheFile -Raw
 
           $match = [regex]::Match(
@@ -1194,11 +1144,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path $icuTarget | Out-Null
 
             $icuName = [IO.Path]::GetFileName($icuData)
-
             Copy-Item $icuData (Join-Path $icuTarget $icuName) -Force
-
-            $env:ICU_MODE = "DAT"
-            $env:ICU_DAT_NAME = $icuName
 
             "ICU_MODE=DAT" | Add-Content $env:GITHUB_ENV
             "ICU_DAT_NAME=$icuName" | Add-Content $env:GITHUB_ENV
@@ -1209,16 +1155,12 @@ jobs:
               throw "Neither ICU DAT nor ICU data DLL was found."
             }
 
-            $env:ICU_MODE = "DLL"
-            $env:ICU_DAT_NAME = ""
-
             "ICU_MODE=DLL" | Add-Content $env:GITHUB_ENV
             "ICU_DAT_NAME=" | Add-Content $env:GITHUB_ENV
           }
 
           Write-Host "Runtime package staged."
           Write-Host "Browser executable: $($browser.Name)"
-          Write-Host "ICU mode: $env:ICU_MODE"
 
       # -------------------------------------------------------
       # 9. Package verification
@@ -1229,11 +1171,9 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $root = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
-
           $bin = Join-Path $root "bin"
 
           $manifestFile = Join-Path $env:BUILD_ROOT "ladybird\Build\release\ladybird-runtime-targets.json"
-
           $manifest = @(Get-Content $manifestFile -Raw | ConvertFrom-Json)
 
           foreach ($item in $manifest) {
@@ -1250,7 +1190,6 @@ jobs:
             throw "Qt Windows platform plugin missing."
           }
 
-          # Ensure development tools and test executables are not packaged.
           $forbiddenPatterns = @(
             "test*.exe",
             "*test*.exe",
@@ -1304,9 +1243,7 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $root = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
-
           $bin = Join-Path $root "bin"
-
           $exe = Join-Path $bin $env:LADYBIRD_EXE_NAME
 
           if (!(Test-Path $exe -PathType Leaf)) {
@@ -1318,7 +1255,6 @@ jobs:
           Remove-Item Env:LADYBIRD_ICU_DATA -ErrorAction SilentlyContinue
 
           $env:PATH = "$bin;$env:PATH"
-
           $env:QT_PLUGIN_PATH = $bin
           $env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $bin "platforms"
 
@@ -1338,7 +1274,6 @@ jobs:
 
           try {
             Start-Sleep -Seconds 20
-
             $process.Refresh()
 
             if ($process.HasExited) {
@@ -1369,9 +1304,7 @@ jobs:
           }
 
           $stage = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
-
           $output = Join-Path $env:BUILD_ROOT "dist"
-
           $upload = Join-Path $env:GITHUB_WORKSPACE "_upload"
 
           New-Item -ItemType Directory -Force -Path $output,$upload | Out-Null
@@ -1401,7 +1334,6 @@ jobs:
           Set-Location $env:BUILD_ROOT
 
           $stage = "dist\Ladybird-Windows-x64"
-
           $zip = "dist\Ladybird-Windows-x64.zip"
 
           if (!(Test-Path $stage -PathType Container)) {
