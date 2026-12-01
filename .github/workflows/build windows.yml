@@ -62,20 +62,10 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path $root | Out-Null
 
-          & robocopy.exe `
-            $env:GITHUB_WORKSPACE `
-            $root `
-            /E `
-            /COPY:DAT `
-            /DCOPY:DAT `
-            /R:2 `
-            /W:1 `
-            /XD .git
+          & robocopy.exe $env:GITHUB_WORKSPACE $root /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /XD .git
 
-          $robocopyExit = $LASTEXITCODE
-
-          if ($robocopyExit -ge 8) {
-            throw "Robocopy failed: $robocopyExit"
+          if ($LASTEXITCODE -ge 8) {
+            throw "Robocopy failed: $LASTEXITCODE"
           }
 
           $global:LASTEXITCODE = 0
@@ -84,8 +74,7 @@ jobs:
           $binaryCache = Join-Path $root ".vcpkg-binary-cache"
           $downloads = Join-Path $root "vcpkg-downloads"
 
-          New-Item -ItemType Directory -Force -Path `
-            $tmp,$binaryCache,$downloads | Out-Null
+          New-Item -ItemType Directory -Force -Path $tmp,$binaryCache,$downloads | Out-Null
 
           @(
             "BUILD_ROOT=$root"
@@ -96,16 +85,16 @@ jobs:
             "CARGO_HOME=$env:USERPROFILE\.cargo"
           ) | Add-Content $env:GITHUB_ENV
 
-          if (!(Test-Path (Join-Path $root ".github\workflows\build windows.yml"))) {
-            throw "Workflow file was not copied correctly."
-          }
+          git config --global core.longpaths true
+          git config --global http.lowSpeedLimit 1000
+          git config --global http.lowSpeedTime 120
 
           Write-Host "Build root: $root"
           Write-Host "vcpkg binary cache: $binaryCache"
           Write-Host "vcpkg downloads: $downloads"
 
       # -------------------------------------------------------
-      # 2. Toolchains
+      # 2. Toolchains and Cargo cache
       # -------------------------------------------------------
 
       - name: Setup MSVC
@@ -151,8 +140,6 @@ jobs:
           cargo --version
           python --version
 
-          git config --global core.longpaths true
-
           $parallel = [Environment]::ProcessorCount
 
           if ($parallel -lt 2) {
@@ -172,7 +159,6 @@ jobs:
       - name: Install latest stable LLVM
         run: |
           $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $false
 
           $headers = @{
             "Accept" = "application/vnd.github+json"
@@ -202,9 +188,7 @@ jobs:
           $version = $release.tag_name -replace '^llvmorg-',''
 
           $asset = $release.assets |
-            Where-Object {
-              $_.name -eq "LLVM-$version-win64.msi"
-            } |
+            Where-Object { $_.name -eq "LLVM-$version-win64.msi" } |
             Select-Object -First 1
 
           if (!$asset) {
@@ -255,7 +239,6 @@ jobs:
             if (Test-Path $msiLog) {
               Get-Content $msiLog -Tail 100
             }
-
             throw "LLVM installation failed: $($process.ExitCode)"
           }
 
@@ -278,7 +261,6 @@ jobs:
           }
 
           $bin = Join-Path $llvmRoot "bin"
-
           $clang = Join-Path $bin "clang.exe"
           $clangCl = Join-Path $bin "clang-cl.exe"
           $lld = Join-Path $bin "lld-link.exe"
@@ -321,22 +303,15 @@ jobs:
       - name: Verify compiler toolchain
         run: |
           $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $false
 
           & $env:LLVM_CLANG --version
-          if ($LASTEXITCODE -ne 0) {
-            throw "clang verification failed."
-          }
+          if ($LASTEXITCODE -ne 0) { throw "clang verification failed." }
 
           & $env:LLVM_CLANG_CL --version
-          if ($LASTEXITCODE -ne 0) {
-            throw "clang-cl verification failed."
-          }
+          if ($LASTEXITCODE -ne 0) { throw "clang-cl verification failed." }
 
           & $env:LLVM_LLD_LINK --version
-          if ($LASTEXITCODE -ne 0) {
-            throw "lld-link verification failed."
-          }
+          if ($LASTEXITCODE -ne 0) { throw "lld-link verification failed." }
 
           cl
           rustc -vV
@@ -346,6 +321,7 @@ jobs:
 
       # -------------------------------------------------------
       # 4. Checkout upstream Ladybird
+      # Branch, tag and commit are resolved independently.
       # -------------------------------------------------------
 
       - name: Checkout Ladybird upstream
@@ -361,56 +337,61 @@ jobs:
             throw "Upstream ref cannot be empty."
           }
 
-          git clone --filter=blob:none --no-checkout `
-            https://github.com/LadybirdBrowser/ladybird.git ladybird
+          $source = Join-Path $env:BUILD_ROOT "ladybird"
 
-          if ($LASTEXITCODE -ne 0) {
-            throw "Ladybird clone failed."
-          }
+          New-Item -ItemType Directory -Force -Path $source | Out-Null
 
-          Set-Location (Join-Path $env:BUILD_ROOT "ladybird")
+          Set-Location $source
+
+          git init
+          if ($LASTEXITCODE -ne 0) { throw "git init failed." }
+
+          git remote add origin https://github.com/LadybirdBrowser/ladybird.git
+          if ($LASTEXITCODE -ne 0) { throw "Adding upstream remote failed." }
+
+          $refspec = $null
 
           if ($requested -match '^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$') {
             Write-Host "Detected commit SHA: $requested"
-
-            git fetch --depth=1 origin $requested
-
-            if ($LASTEXITCODE -ne 0) {
-              throw "Unable to fetch requested commit."
-            }
-
-            git checkout --detach FETCH_HEAD
+            $refspec = $requested
           } else {
             $branchResult = git ls-remote --exit-code --heads origin "refs/heads/$requested" 2>$null
 
             if ($LASTEXITCODE -eq 0 -and $branchResult) {
               Write-Host "Detected upstream branch: $requested"
-
-              git fetch --depth=1 origin "refs/heads/$requested"
-
-              if ($LASTEXITCODE -ne 0) {
-                throw "Unable to fetch requested branch."
-              }
-
-              git checkout --detach FETCH_HEAD
+              $refspec = "refs/heads/$requested"
             } else {
               $tagResult = git ls-remote --exit-code --tags origin "refs/tags/$requested" 2>$null
 
               if ($LASTEXITCODE -ne 0 -or !$tagResult) {
-                throw "Requested ref is neither an existing branch, tag, nor commit: $requested"
+                throw "Ref is not an upstream branch, tag or commit: $requested"
               }
 
               Write-Host "Detected upstream tag: $requested"
-
-              git fetch --depth=1 origin "refs/tags/$requested"
-
-              if ($LASTEXITCODE -ne 0) {
-                throw "Unable to fetch requested tag."
-              }
-
-              git checkout --detach FETCH_HEAD
+              $refspec = "refs/tags/$requested"
             }
           }
+
+          $fetched = $false
+
+          for ($attempt = 1; $attempt -le 4; $attempt++) {
+            Write-Host "Fetching Ladybird ref, attempt $attempt."
+
+            git -c protocol.version=2 fetch --depth=1 origin $refspec
+
+            if ($LASTEXITCODE -eq 0) {
+              $fetched = $true
+              break
+            }
+
+            Start-Sleep -Seconds (10 * $attempt)
+          }
+
+          if (!$fetched) {
+            throw "Unable to fetch requested Ladybird ref after retries."
+          }
+
+          git checkout --detach FETCH_HEAD
 
           if ($LASTEXITCODE -ne 0) {
             throw "Ladybird checkout failed."
@@ -483,11 +464,7 @@ jobs:
             throw "CrashReport function patch anchor not found."
           }
 
-          [IO.File]::WriteAllText(
-            $file,
-            $source,
-            [Text.UTF8Encoding]::new($false)
-          )
+          [IO.File]::WriteAllText($file,$source,[Text.UTF8Encoding]::new($false))
 
           Write-Host "CrashReport patch verified."
 
@@ -514,11 +491,7 @@ jobs:
             throw "FontSkia patch anchor not found."
           }
 
-          [IO.File]::WriteAllText(
-            $fontFile,
-            $fontSource,
-            [Text.UTF8Encoding]::new($false)
-          )
+          [IO.File]::WriteAllText($fontFile,$fontSource,[Text.UTF8Encoding]::new($false))
 
           $cpuFile = Join-Path $ladybird "Meta\CMake\compile_options.cmake"
 
@@ -546,16 +519,12 @@ jobs:
             throw "Rust CPU target patch anchor not found."
           }
 
-          [IO.File]::WriteAllText(
-            $cpuFile,
-            $cpuSource,
-            [Text.UTF8Encoding]::new($false)
-          )
+          [IO.File]::WriteAllText($cpuFile,$cpuSource,[Text.UTF8Encoding]::new($false))
 
           Write-Host "FontSkia and CPU target patches verified."
 
       # -------------------------------------------------------
-      # 6. vcpkg baseline and bootstrap
+      # 6. Read vcpkg baseline from selected upstream version
       # -------------------------------------------------------
 
       - name: Read upstream vcpkg baseline
@@ -565,15 +534,20 @@ jobs:
           Set-Location (Join-Path $env:BUILD_ROOT "ladybird")
 
           $manifest = Get-Content vcpkg.json -Raw | ConvertFrom-Json
-          $baseline = $manifest.'builtin-baseline'
+          $baseline = [string]$manifest.'builtin-baseline'
 
-          if ([string]::IsNullOrWhiteSpace($baseline)) {
-            throw "vcpkg builtin-baseline missing."
+          if ($baseline -notmatch '^[0-9a-fA-F]{40}$') {
+            throw "Invalid or missing vcpkg builtin-baseline: $baseline"
           }
 
           "VCPKG_BASELINE=$baseline" | Add-Content $env:GITHUB_ENV
 
-          Write-Host "vcpkg baseline: $baseline"
+          Write-Host "Selected vcpkg baseline: $baseline"
+
+      # -------------------------------------------------------
+      # 7. Fetch exact vcpkg baseline WITHOUT partial clone
+      # This avoids promisor remote lazy-fetch failures.
+      # -------------------------------------------------------
 
       - name: Checkout and bootstrap vcpkg
         run: |
@@ -582,20 +556,62 @@ jobs:
 
           Set-Location $env:BUILD_ROOT
 
-          git clone --filter=blob:none `
-            https://github.com/microsoft/vcpkg.git vcpkg
+          $vcpkgRoot = Join-Path $env:BUILD_ROOT "vcpkg"
 
-          if ($LASTEXITCODE -ne 0) {
-            throw "vcpkg clone failed."
+          New-Item -ItemType Directory -Force -Path $vcpkgRoot | Out-Null
+
+          Set-Location $vcpkgRoot
+
+          git init
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg git init failed." }
+
+          git remote add origin https://github.com/microsoft/vcpkg.git
+          if ($LASTEXITCODE -ne 0) { throw "Adding vcpkg remote failed." }
+
+          $fetched = $false
+
+          for ($attempt = 1; $attempt -le 4; $attempt++) {
+            Write-Host "Fetching vcpkg baseline $env:VCPKG_BASELINE (attempt $attempt)."
+
+            # IMPORTANT:
+            # Do not use --filter=blob:none here.
+            # The fetched commit must contain its complete file tree.
+            git -c protocol.version=2 fetch --depth=1 origin $env:VCPKG_BASELINE
+
+            if ($LASTEXITCODE -eq 0) {
+              $fetched = $true
+              break
+            }
+
+            Write-Warning "vcpkg fetch failed. Retrying."
+            Start-Sleep -Seconds (10 * $attempt)
           }
 
-          Set-Location (Join-Path $env:BUILD_ROOT "vcpkg")
+          if (!$fetched) {
+            throw "Unable to fetch vcpkg baseline after 4 attempts."
+          }
 
-          git checkout --detach "$env:VCPKG_BASELINE"
+          git checkout --detach FETCH_HEAD
 
           if ($LASTEXITCODE -ne 0) {
             throw "vcpkg baseline checkout failed."
           }
+
+          $actual = (git rev-parse HEAD).Trim()
+
+          if ($actual -ne $env:VCPKG_BASELINE) {
+            throw "vcpkg baseline mismatch. Expected $env:VCPKG_BASELINE, got $actual"
+          }
+
+          if (Test-Path ".git\objects\info\alternates") {
+            throw "Unexpected Git object alternates detected."
+          }
+
+          if (Test-Path ".git\objects\info\promisor") {
+            throw "Unexpected promisor repository detected."
+          }
+
+          Write-Host "vcpkg baseline checked out: $actual"
 
           .\bootstrap-vcpkg.bat -disableMetrics
 
@@ -603,13 +619,13 @@ jobs:
             throw "vcpkg bootstrap failed."
           }
 
-          $vcpkgRoot = (Get-Location).Path
-
           "VCPKG_ROOT=$vcpkgRoot" | Add-Content $env:GITHUB_ENV
           $vcpkgRoot | Add-Content $env:GITHUB_PATH
 
+          Write-Host "vcpkg bootstrap completed."
+
       # -------------------------------------------------------
-      # 7. dav1d MSVC overlay
+      # 8. dav1d MSVC overlay
       # -------------------------------------------------------
 
       - name: Create dav1d MSVC overlay
@@ -625,7 +641,6 @@ jobs:
           }
 
           New-Item -ItemType Directory -Force -Path $overlayPort | Out-Null
-
           Copy-Item "$sourcePort\*" $overlayPort -Recurse -Force
 
           $portfile = Join-Path $overlayPort "portfile.cmake"
@@ -667,16 +682,10 @@ jobs:
             )
 
             $patch = ($patchLines -join "`n") + "`n"
-
             $insertAt = $content.IndexOf($anchor) + $anchor.Length
-
             $content = $content.Insert($insertAt,"`n" + $patch)
 
-            [IO.File]::WriteAllText(
-              $portfile,
-              $content,
-              [Text.UTF8Encoding]::new($false)
-            )
+            [IO.File]::WriteAllText($portfile,$content,[Text.UTF8Encoding]::new($false))
           }
 
           if ((Get-Content $portfile -Raw) -notmatch "Applied dav1d MSVC stdatomic.h compatibility patch") {
@@ -690,7 +699,6 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $triplets = Join-Path $env:BUILD_ROOT "vcpkg-overlays\triplets"
-
           New-Item -ItemType Directory -Force -Path $triplets | Out-Null
 
           $source = Join-Path $env:VCPKG_ROOT "triplets\x64-windows.cmake"
@@ -707,7 +715,7 @@ jobs:
           "VCPKG_OVERLAY_TRIPLETS=$triplets" | Add-Content $env:GITHUB_ENV
 
       # -------------------------------------------------------
-      # 8. Read PDF.js configuration from selected upstream ref
+      # 9. Read PDF.js configuration from selected upstream ref
       # -------------------------------------------------------
 
       - name: Read PDF.js upstream configuration
@@ -717,11 +725,8 @@ jobs:
 
           $sourceRoot = Join-Path $env:BUILD_ROOT "ladybird"
 
-          $manifestFile = Join-Path $sourceRoot `
-            "Meta\CMake\vcpkg\overlay-ports\pdfjs\vcpkg.json"
-
-          $portfile = Join-Path $sourceRoot `
-            "Meta\CMake\vcpkg\overlay-ports\pdfjs\portfile.cmake"
+          $manifestFile = Join-Path $sourceRoot "Meta\CMake\vcpkg\overlay-ports\pdfjs\vcpkg.json"
+          $portfile = Join-Path $sourceRoot "Meta\CMake\vcpkg\overlay-ports\pdfjs\portfile.cmake"
 
           if (!(Test-Path $manifestFile)) {
             throw "Upstream PDF.js vcpkg.json not found."
@@ -740,39 +745,20 @@ jobs:
 
           $port = Get-Content $portfile -Raw
 
-          $urlMatch = [regex]::Match(
-            $port,
-            '(?s)URLS\s+"([^"]+)"'
-          )
+          $urlMatch = [regex]::Match($port,'(?s)URLS\s+"([^"]+)"')
+          $filenameMatch = [regex]::Match($port,'(?s)FILENAME\s+"([^"]+)"')
+          $shaMatch = [regex]::Match($port,'(?is)SHA512\s+([a-f0-9]{128})')
 
-          $filenameMatch = [regex]::Match(
-            $port,
-            '(?s)FILENAME\s+"([^"]+)"'
-          )
-
-          $shaMatch = [regex]::Match(
-            $port,
-            '(?is)SHA512\s+([a-f0-9]{128})'
-          )
-
-          if (!$urlMatch.Success) {
-            throw "Unable to parse PDF.js URLS from portfile.cmake."
-          }
-
-          if (!$filenameMatch.Success) {
-            throw "Unable to parse PDF.js FILENAME from portfile.cmake."
-          }
-
-          if (!$shaMatch.Success) {
-            throw "Unable to parse PDF.js SHA512 from portfile.cmake."
-          }
+          if (!$urlMatch.Success) { throw "Unable to parse PDF.js URLS." }
+          if (!$filenameMatch.Success) { throw "Unable to parse PDF.js FILENAME." }
+          if (!$shaMatch.Success) { throw "Unable to parse PDF.js SHA512." }
 
           $url = $urlMatch.Groups[1].Value.Replace('${VERSION}',$version)
           $filename = $filenameMatch.Groups[1].Value.Replace('${VERSION}',$version)
           $sha512 = $shaMatch.Groups[1].Value.ToLowerInvariant()
 
           if ($url -notmatch '^https://') {
-            throw "PDF.js download URL must use HTTPS."
+            throw "PDF.js URL must use HTTPS."
           }
 
           if ([IO.Path]::GetFileName($filename) -ne $filename) {
@@ -793,7 +779,7 @@ jobs:
           Write-Host "PDF.js SHA512: $sha512"
 
       # -------------------------------------------------------
-      # 9. Generate cache key
+      # 10. Cache key
       # -------------------------------------------------------
 
       - name: Generate vcpkg cache key
@@ -823,9 +809,7 @@ jobs:
           $parts += "llvm=$env:LLVM_VERSION"
           $parts += "triplet=x64-windows-release"
 
-          $text = $parts -join "`n"
-
-          $bytes = [Text.Encoding]::UTF8.GetBytes($text)
+          $bytes = [Text.Encoding]::UTF8.GetBytes(($parts -join "`n"))
           $sha = [Security.Cryptography.SHA256]::HashData($bytes)
           $key = [Convert]::ToHexString($sha).ToLowerInvariant()
 
@@ -835,7 +819,7 @@ jobs:
           Write-Host "vcpkg cache fingerprint: $key"
 
       # -------------------------------------------------------
-      # 10. Restore vcpkg caches
+      # 11. Restore vcpkg caches
       # -------------------------------------------------------
 
       - name: Cache vcpkg binary packages
@@ -855,7 +839,7 @@ jobs:
             windows-2025-vcpkg-downloads-
 
       # -------------------------------------------------------
-      # 11. Download PDF.js with retries and SHA512 verification
+      # 12. Download PDF.js, retry and verify SHA512
       # -------------------------------------------------------
 
       - name: Prefetch PDF.js into vcpkg download cache
@@ -872,35 +856,27 @@ jobs:
           function Test-PdfJsHash {
             param([string]$Path)
 
-            if (!(Test-Path $Path -PathType Leaf)) {
-              return $false
-            }
+            if (!(Test-Path $Path -PathType Leaf)) { return $false }
 
             $actual = (Get-FileHash $Path -Algorithm SHA512).Hash.ToLowerInvariant()
             return ($actual -eq $expected)
           }
 
           if (Test-PdfJsHash $destination) {
-            Write-Host "PDF.js already exists in cache and SHA512 is valid."
+            Write-Host "PDF.js cache hit and SHA512 verified."
             return
           }
 
-          if (Test-Path $destination) {
-            Remove-Item $destination -Force
-          }
+          Remove-Item $destination -Force -ErrorAction SilentlyContinue
 
           $temporary = "$destination.download"
-
-          if (Test-Path $temporary) {
-            Remove-Item $temporary -Force
-          }
+          Remove-Item $temporary -Force -ErrorAction SilentlyContinue
 
           $downloaded = $false
 
-          # First: upstream URL with retries.
           for ($attempt = 1; $attempt -le 3; $attempt++) {
             try {
-              Write-Host "Downloading PDF.js from upstream URL, attempt $attempt."
+              Write-Host "PDF.js original URL attempt $attempt."
 
               Invoke-WebRequest `
                 -Uri $env:PDFJS_URL `
@@ -913,7 +889,7 @@ jobs:
                 break
               }
 
-              Write-Warning "Downloaded PDF.js SHA512 mismatch."
+              Write-Warning "PDF.js SHA512 mismatch."
               Remove-Item $temporary -Force -ErrorAction SilentlyContinue
             } catch {
               Write-Warning "Original PDF.js download failed: $_"
@@ -923,7 +899,6 @@ jobs:
             Start-Sleep -Seconds (5 * $attempt)
           }
 
-          # Second: GitHub Release Assets API.
           if (!$downloaded) {
             $tag = "v$env:PDFJS_VERSION"
 
@@ -937,14 +912,24 @@ jobs:
 
             Write-Host "Trying GitHub Release Assets API: $releaseUrl"
 
-            $release = Invoke-RestMethod `
-              -Uri $releaseUrl `
-              -Headers $headers
+            $release = $null
+
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                $release = Invoke-RestMethod -Uri $releaseUrl -Headers $headers
+                break
+              } catch {
+                Write-Warning "PDF.js release API request failed: $_"
+                Start-Sleep -Seconds (5 * $attempt)
+              }
+            }
+
+            if (!$release) {
+              throw "Unable to retrieve PDF.js GitHub release metadata."
+            }
 
             $asset = $release.assets |
-              Where-Object {
-                $_.name -eq $filename
-              } |
+              Where-Object { $_.name -eq $filename } |
               Select-Object -First 1
 
             if (!$asset) {
@@ -959,7 +944,7 @@ jobs:
 
             for ($attempt = 1; $attempt -le 3; $attempt++) {
               try {
-                Write-Host "Downloading PDF.js through Assets API, attempt $attempt."
+                Write-Host "PDF.js Assets API download attempt $attempt."
 
                 Invoke-WebRequest `
                   -Uri $asset.url `
@@ -972,7 +957,7 @@ jobs:
                   break
                 }
 
-                Write-Warning "Assets API download SHA512 mismatch."
+                Write-Warning "Assets API SHA512 mismatch."
                 Remove-Item $temporary -Force -ErrorAction SilentlyContinue
               } catch {
                 Write-Warning "Assets API download failed: $_"
@@ -994,10 +979,9 @@ jobs:
           }
 
           Write-Host "PDF.js verified and stored in vcpkg downloads cache."
-          Write-Host "File: $destination"
 
       # -------------------------------------------------------
-      # 12. Configure CMake
+      # 13. Configure CMake with retry
       # -------------------------------------------------------
 
       - name: Configure Ladybird
@@ -1015,45 +999,60 @@ jobs:
           New-Item -ItemType Directory -Force -Path $buildRoot | Out-Null
 
           $apiQuery = Join-Path $buildRoot ".cmake\api\v1\query"
-
           New-Item -ItemType Directory -Force -Path $apiQuery | Out-Null
+          New-Item -ItemType File -Force -Path (Join-Path $apiQuery "codemodel-v2") | Out-Null
 
-          New-Item -ItemType File -Force -Path (
-            Join-Path $apiQuery "codemodel-v2"
-          ) | Out-Null
+          $arguments = @(
+            "-S", $sourceRoot,
+            "-B", $buildRoot,
+            "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DBUILD_TESTING=OFF",
+            "-DLADYBIRD_BASELINE_CPU_TARGET=OFF",
+            "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+            "-DCMAKE_C_COMPILER=$env:LLVM_CLANG_CL",
+            "-DCMAKE_CXX_COMPILER=$env:LLVM_CLANG_CL",
+            "-DCMAKE_LINKER=$env:LLVM_LLD_LINK",
+            "-DCMAKE_MAKE_PROGRAM=ninja",
+            "-DCMAKE_C_FLAGS=/clang:-march=x86-64-v3",
+            "-DCMAKE_CXX_FLAGS=/clang:-march=x86-64-v3",
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake",
+            "-DVCPKG_TARGET_TRIPLET=x64-windows",
+            "-DVCPKG_HOST_TRIPLET=x64-windows",
+            "-DVCPKG_MANIFEST_MODE=ON",
+            "-DVCPKG_MANIFEST_INSTALL=ON",
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL"
+          )
 
-          cmake -S $sourceRoot -B $buildRoot -G Ninja `
-            -DCMAKE_BUILD_TYPE=Release `
-            -DBUILD_TESTING=OFF `
-            -DLADYBIRD_BASELINE_CPU_TARGET=OFF `
-            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON `
-            "-DCMAKE_C_COMPILER=$env:LLVM_CLANG_CL" `
-            "-DCMAKE_CXX_COMPILER=$env:LLVM_CLANG_CL" `
-            "-DCMAKE_LINKER=$env:LLVM_LLD_LINK" `
-            "-DCMAKE_MAKE_PROGRAM=ninja" `
-            -DCMAKE_C_FLAGS="/clang:-march=x86-64-v3" `
-            -DCMAKE_CXX_FLAGS="/clang:-march=x86-64-v3" `
-            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET=x64-windows `
-            -DVCPKG_HOST_TRIPLET=x64-windows `
-            "-DVCPKG_OVERLAY_TRIPLETS=$env:VCPKG_OVERLAY_TRIPLETS" `
-            "-DVCPKG_OVERLAY_PORTS=$env:VCPKG_OVERLAY_PORTS" `
-            -DVCPKG_MANIFEST_MODE=ON `
-            -DVCPKG_MANIFEST_INSTALL=ON `
-            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
+          $arguments += "-DVCPKG_OVERLAY_TRIPLETS=$env:VCPKG_OVERLAY_TRIPLETS"
+          $arguments += "-DVCPKG_OVERLAY_PORTS=$env:VCPKG_OVERLAY_PORTS"
 
-          if ($LASTEXITCODE -ne 0) {
-            throw "CMake configuration failed."
+          $configured = $false
+
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            Write-Host "CMake configure attempt $attempt."
+
+            & cmake @arguments
+
+            if ($LASTEXITCODE -eq 0) {
+              $configured = $true
+              break
+            }
+
+            Write-Warning "CMake configure failed. Retrying after delay."
+            Start-Sleep -Seconds (20 * $attempt)
           }
 
-          $global:LASTEXITCODE = 0
+          if (!$configured) {
+            throw "CMake configuration failed after 3 attempts."
+          }
 
           "LADYBIRD_BUILD_DIR=$buildRoot" | Add-Content $env:GITHUB_ENV
 
           Write-Host "CMake configuration completed."
 
       # -------------------------------------------------------
-      # 13. Dynamic target discovery
+      # 14. Dynamic target discovery from upstream CMake
       # -------------------------------------------------------
 
       - name: Discover runtime targets from upstream CMake
@@ -1080,17 +1079,11 @@ jobs:
             throw "Unable to parse ladybird_helper_processes."
           }
 
-          $helperBody = [regex]::Replace(
-            $helperMatch.Groups[1].Value,
-            '(?m)#.*$',
-            ''
-          )
+          $helperBody = [regex]::Replace($helperMatch.Groups[1].Value,'(?m)#.*$','')
 
           $helpers = @(
-            [regex]::Matches(
-              $helperBody,
-              '[A-Za-z_][A-Za-z0-9_]*'
-            ) | ForEach-Object { $_.Value }
+            [regex]::Matches($helperBody,'[A-Za-z_][A-Za-z0-9_]*') |
+              ForEach-Object { $_.Value }
           )
 
           $installFile = Join-Path $sourceRoot "UI\cmake\InstallRules.cmake"
@@ -1110,31 +1103,18 @@ jobs:
             throw "Unable to parse ladybird_applications."
           }
 
-          $appsBody = [regex]::Replace(
-            $appsMatch.Groups[1].Value,
-            '(?m)#.*$',
-            ''
-          )
-
-          $appsBody = $appsBody.Replace(
-            '${ladybird_helper_processes}',
-            ($helpers -join " ")
-          )
+          $appsBody = [regex]::Replace($appsMatch.Groups[1].Value,'(?m)#.*$','')
+          $appsBody = $appsBody.Replace('${ladybird_helper_processes}',($helpers -join " "))
 
           $runtimeNames = @(
-            [regex]::Matches(
-              $appsBody,
-              '[A-Za-z_][A-Za-z0-9_]*'
-            ) | ForEach-Object { $_.Value } |
+            [regex]::Matches($appsBody,'[A-Za-z_][A-Za-z0-9_]*') |
+              ForEach-Object { $_.Value } |
               Select-Object -Unique
           )
 
           if ($runtimeNames -notcontains "ladybird") {
             throw "Upstream runtime application list does not contain ladybird."
           }
-
-          Write-Host "Upstream runtime applications:"
-          $runtimeNames | ForEach-Object { Write-Host " - $_" }
 
           $replyDir = Join-Path $buildRoot ".cmake\api\v1\reply"
 
@@ -1147,7 +1127,6 @@ jobs:
           }
 
           $indexJson = Get-Content $index.FullName -Raw | ConvertFrom-Json
-
           $codemodelRef = $indexJson.reply.'codemodel-v2'
 
           if (!$codemodelRef) {
@@ -1156,7 +1135,6 @@ jobs:
 
           $codemodelPath = Join-Path $replyDir $codemodelRef.jsonFile
           $codemodel = Get-Content $codemodelPath -Raw | ConvertFrom-Json
-
           $configuration = $codemodel.configurations | Select-Object -First 1
 
           if (!$configuration) {
@@ -1198,9 +1176,7 @@ jobs:
               if ([IO.Path]::IsPathRooted($artifactPath)) {
                 $expectedPath = [IO.Path]::GetFullPath($artifactPath)
               } else {
-                $expectedPath = [IO.Path]::GetFullPath(
-                  (Join-Path $buildRoot $artifactPath)
-                )
+                $expectedPath = [IO.Path]::GetFullPath((Join-Path $buildRoot $artifactPath))
               }
 
               $manifest += [PSCustomObject]@{
@@ -1217,17 +1193,13 @@ jobs:
 
           $manifestFile = Join-Path $buildRoot "ladybird-runtime-targets.json"
 
-          $manifest |
-            ConvertTo-Json -Depth 5 |
-            Set-Content $manifestFile -Encoding utf8
+          $manifest | ConvertTo-Json -Depth 5 | Set-Content $manifestFile -Encoding utf8
 
           Write-Host "Runtime executable plan:"
           $manifest | Format-Table -AutoSize
 
-          Write-Host "Runtime targets discovered successfully."
-
       # -------------------------------------------------------
-      # 14. Verify compiler flags
+      # 15. Verify compiler flags
       # -------------------------------------------------------
 
       - name: Verify x86-64-v3 compile commands
@@ -1270,7 +1242,6 @@ jobs:
             $bad | Select-Object -First 30 | ForEach-Object {
               Write-Host "Invalid CPU target: $_"
             }
-
             throw "Found native or x86-64-v2 CPU target."
           }
 
@@ -1278,14 +1249,13 @@ jobs:
             $missing | Select-Object -First 30 | ForEach-Object {
               Write-Host "Missing x86-64-v3: $_"
             }
-
             throw "Some C/C++ commands do not use x86-64-v3."
           }
 
           Write-Host "Verified $($entries.Count) compile commands."
 
       # -------------------------------------------------------
-      # 15. Build
+      # 16. Build
       # -------------------------------------------------------
 
       - name: Build Ladybird runtime targets
@@ -1335,7 +1305,7 @@ jobs:
           Write-Host "Build completed."
 
       # -------------------------------------------------------
-      # 16. Verify EXE files AFTER build
+      # 17. Verify executable outputs
       # -------------------------------------------------------
 
       - name: Verify build outputs
@@ -1346,7 +1316,6 @@ jobs:
           $manifestFile = Join-Path $build "ladybird-runtime-targets.json"
 
           $manifest = @(Get-Content $manifestFile -Raw | ConvertFrom-Json)
-
           $verified = @()
 
           foreach ($item in $manifest) {
@@ -1381,21 +1350,18 @@ jobs:
             }
 
             Write-Host "Verified: $($item.Target)"
-            Write-Host "Path: $actualPath"
           }
 
           if (!($verified | Where-Object { $_.Target -eq "ladybird" })) {
             throw "Browser executable not verified."
           }
 
-          $verified |
-            ConvertTo-Json -Depth 5 |
-            Set-Content $manifestFile -Encoding utf8
+          $verified | ConvertTo-Json -Depth 5 | Set-Content $manifestFile -Encoding utf8
 
           Write-Host "All runtime executables verified."
 
       # -------------------------------------------------------
-      # 17. Stage runtime package
+      # 18. Stage runtime package
       # -------------------------------------------------------
 
       - name: Stage runtime package
@@ -1442,9 +1408,7 @@ jobs:
           $manifest = @(Get-Content $manifestFile -Raw | ConvertFrom-Json)
 
           foreach ($item in $manifest) {
-            Copy-UniqueRuntimeFile `
-              -Source $item.Path `
-              -Destination (Join-Path $bin $item.Name)
+            Copy-UniqueRuntimeFile -Source $item.Path -Destination (Join-Path $bin $item.Name)
           }
 
           $browser = $manifest |
@@ -1455,8 +1419,7 @@ jobs:
             throw "Browser executable missing."
           }
 
-          "LADYBIRD_EXE_NAME=$($browser.Name)" |
-            Add-Content $env:GITHUB_ENV
+          "LADYBIRD_EXE_NAME=$($browser.Name)" | Add-Content $env:GITHUB_ENV
 
           # Build output DLLs.
           $buildBin = Join-Path $build "bin"
@@ -1464,9 +1427,7 @@ jobs:
           if (Test-Path $buildBin -PathType Container) {
             Get-ChildItem $buildBin -File -Filter "*.dll" |
               ForEach-Object {
-                Copy-UniqueRuntimeFile `
-                  -Source $_.FullName `
-                  -Destination (Join-Path $bin $_.Name)
+                Copy-UniqueRuntimeFile -Source $_.FullName -Destination (Join-Path $bin $_.Name)
               }
           }
 
@@ -1476,24 +1437,18 @@ jobs:
           if (Test-Path $vcpkgBin -PathType Container) {
             Get-ChildItem $vcpkgBin -File -Filter "*.dll" |
               ForEach-Object {
-                Copy-UniqueRuntimeFile `
-                  -Source $_.FullName `
-                  -Destination (Join-Path $bin $_.Name)
+                Copy-UniqueRuntimeFile -Source $_.FullName -Destination (Join-Path $bin $_.Name)
               }
           }
 
-          # Find Qt platform plugin.
+          # Qt platform plugin.
           $platformPlugin = Get-ChildItem $build -Recurse -File -Filter "qwindows.dll" |
             Where-Object {
               $_.FullName -match '[\\/]plugins[\\/]platforms[\\/]qwindows\.dll$'
             } |
             Sort-Object @{
               Expression = {
-                if ($_.FullName -match '[\\/]vcpkg_installed[\\/]x64-windows[\\/]') {
-                  0
-                } else {
-                  1
-                }
+                if ($_.FullName -match '[\\/]vcpkg_installed[\\/]x64-windows[\\/]') { 0 } else { 1 }
               }
             } |
             Select-Object -First 1
@@ -1503,8 +1458,6 @@ jobs:
           }
 
           $qtPluginRoot = Split-Path $platformPlugin.Directory.FullName -Parent
-
-          Write-Host "Qt plugin root: $qtPluginRoot"
 
           $excludedPluginCategories = @(
             "designer"
@@ -1517,47 +1470,33 @@ jobs:
           )
 
           Get-ChildItem $qtPluginRoot -Directory |
-            Where-Object {
-              $_.Name -notin $excludedPluginCategories
-            } |
+            Where-Object { $_.Name -notin $excludedPluginCategories } |
             ForEach-Object {
               $category = $_
               $target = Join-Path $bin $category.Name
 
-              $plugins = @(
-                Get-ChildItem $category.FullName -Recurse -File -Filter "*.dll"
-              )
+              Get-ChildItem $category.FullName -Recurse -File -Filter "*.dll" |
+                ForEach-Object {
+                  $relative = $_.FullName.Substring($category.FullName.Length).TrimStart("\")
+                  $destination = Join-Path $target $relative
 
-              foreach ($plugin in $plugins) {
-                $relative = $plugin.FullName.Substring(
-                  $category.FullName.Length
-                ).TrimStart("\")
+                  New-Item -ItemType Directory -Force -Path (Split-Path $destination -Parent) | Out-Null
 
-                $destination = Join-Path $target $relative
-
-                New-Item -ItemType Directory -Force -Path (
-                  Split-Path $destination -Parent
-                ) | Out-Null
-
-                Copy-UniqueRuntimeFile `
-                  -Source $plugin.FullName `
-                  -Destination $destination
-              }
+                  Copy-UniqueRuntimeFile -Source $_.FullName -Destination $destination
+                }
             }
 
           if (!(Test-Path (Join-Path $bin "platforms\qwindows.dll"))) {
             throw "Qt Windows platform plugin missing."
           }
 
-          # Copy generated runtime share directory.
+          # Copy upstream generated share directory.
           $sourceShare = Join-Path $build "share"
 
           if (Test-Path $sourceShare -PathType Container) {
             Get-ChildItem $sourceShare -Force |
               ForEach-Object {
-                Copy-Item $_.FullName `
-                  (Join-Path $share $_.Name) `
-                  -Recurse -Force
+                Copy-Item $_.FullName (Join-Path $share $_.Name) -Recurse -Force
               }
           }
 
@@ -1565,11 +1504,7 @@ jobs:
           $cacheFile = Join-Path $build "CMakeCache.txt"
           $cache = Get-Content $cacheFile -Raw
 
-          $match = [regex]::Match(
-            $cache,
-            '(?m)^LADYBIRD_ICU_DATA_FILE:[^=]*=(.*)$'
-          )
-
+          $match = [regex]::Match($cache,'(?m)^LADYBIRD_ICU_DATA_FILE:[^=]*=(.*)$')
           $icuData = ""
 
           if ($match.Success) {
@@ -1578,11 +1513,9 @@ jobs:
 
           if ($icuData -and (Test-Path $icuData -PathType Leaf)) {
             $icuTarget = Join-Path $share "Lagom\icu"
-
             New-Item -ItemType Directory -Force -Path $icuTarget | Out-Null
 
             $icuName = [IO.Path]::GetFileName($icuData)
-
             Copy-Item $icuData (Join-Path $icuTarget $icuName) -Force
 
             "ICU_MODE=DAT" | Add-Content $env:GITHUB_ENV
@@ -1601,7 +1534,7 @@ jobs:
           Write-Host "Runtime package staged."
 
       # -------------------------------------------------------
-      # 18. Verify package layout
+      # 19. Verify package layout
       # -------------------------------------------------------
 
       - name: Verify package layout
@@ -1661,7 +1594,7 @@ jobs:
           Write-Host "Package layout verified."
 
       # -------------------------------------------------------
-      # 19. Runtime smoke test
+      # 20. Runtime smoke test
       # -------------------------------------------------------
 
       - name: Runtime smoke test
@@ -1688,17 +1621,12 @@ jobs:
             $env:LADYBIRD_ICU_DATA = Join-Path $root "share\Lagom\icu\$env:ICU_DAT_NAME"
           }
 
-          Write-Host "Starting browser executable."
-          Write-Host "Executable: $exe"
+          Write-Host "Starting browser executable: $exe"
 
-          $process = Start-Process `
-            -FilePath $exe `
-            -WorkingDirectory $root `
-            -PassThru
+          $process = Start-Process -FilePath $exe -WorkingDirectory $root -PassThru
 
           try {
             Start-Sleep -Seconds 20
-
             $process.Refresh()
 
             if ($process.HasExited) {
@@ -1715,7 +1643,7 @@ jobs:
           }
 
       # -------------------------------------------------------
-      # 20. Inventory
+      # 21. Inventory
       # -------------------------------------------------------
 
       - name: Generate package inventory
@@ -1746,13 +1674,10 @@ jobs:
               Set-Content (Join-Path $output "PACKAGE-INVENTORY.txt")
           }
 
-          Copy-Item `
-            (Join-Path $output "PACKAGE-INVENTORY.txt") `
-            $upload `
-            -Force
+          Copy-Item (Join-Path $output "PACKAGE-INVENTORY.txt") $upload -Force
 
       # -------------------------------------------------------
-      # 21. ZIP and SHA256
+      # 22. ZIP and SHA256
       # -------------------------------------------------------
 
       - name: Create ZIP and SHA256
@@ -1772,10 +1697,7 @@ jobs:
             Remove-Item $zip -Force
           }
 
-          Compress-Archive `
-            -Path "$stage\*" `
-            -DestinationPath $zip `
-            -CompressionLevel Optimal
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
 
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
 
@@ -1790,7 +1712,6 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $upload = Join-Path $env:GITHUB_WORKSPACE "_upload"
-
           New-Item -ItemType Directory -Force -Path $upload | Out-Null
 
           foreach ($name in @(
@@ -1801,13 +1722,9 @@ jobs:
             $source = Join-Path $env:BUILD_ROOT "dist\$name"
 
             if (!(Test-Path $source -PathType Leaf)) {
-              if ($name -in @(
-                "Ladybird-Windows-x64.zip"
-                "SHA256SUMS.txt"
-              )) {
+              if ($name -in @("Ladybird-Windows-x64.zip","SHA256SUMS.txt")) {
                 throw "Required upload file missing: $source"
               }
-
               continue
             }
 
@@ -1819,7 +1736,7 @@ jobs:
           }
 
       # -------------------------------------------------------
-      # 22. Upload artifact
+      # 23. Upload artifact
       # -------------------------------------------------------
 
       - name: Upload Windows x64 package
@@ -1844,7 +1761,7 @@ jobs:
           retention-days: 14
 
       # -------------------------------------------------------
-      # 23. Optional GitHub pre-release
+      # 24. Optional GitHub pre-release
       # -------------------------------------------------------
 
       - name: Publish GitHub pre-release
