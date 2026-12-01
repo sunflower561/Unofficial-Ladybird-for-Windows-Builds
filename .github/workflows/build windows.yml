@@ -31,6 +31,7 @@ jobs:
     env:
       VCPKG_DISABLE_METRICS: 1
       VCPKG_DEFAULT_TRIPLET: x64-windows
+      VCPKG_DEFAULT_HOST_TRIPLET: x64-windows
       RUSTFLAGS: "-C target-cpu=x86-64-v3"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
 
@@ -61,9 +62,6 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path $root | Out-Null
 
-          Write-Host "Source: $env:GITHUB_WORKSPACE"
-          Write-Host "Destination: $root"
-
           & robocopy.exe `
             $env:GITHUB_WORKSPACE `
             $root `
@@ -76,25 +74,26 @@ jobs:
 
           $robocopyExit = $LASTEXITCODE
 
-          Write-Host "Robocopy exit code: $robocopyExit"
-
           if ($robocopyExit -ge 8) {
-            throw "Robocopy failed with exit code: $robocopyExit"
+            throw "Robocopy failed: $robocopyExit"
           }
 
-          # Robocopy exit codes 0-7 are successful.
           $global:LASTEXITCODE = 0
 
           $tmp = Join-Path $root "tmp"
-          $cache = Join-Path $root ".vcpkg-binary-cache"
+          $binaryCache = Join-Path $root ".vcpkg-binary-cache"
+          $downloads = Join-Path $root "vcpkg-downloads"
 
-          New-Item -ItemType Directory -Force -Path $tmp,$cache | Out-Null
+          New-Item -ItemType Directory -Force -Path `
+            $tmp,$binaryCache,$downloads | Out-Null
 
           @(
             "BUILD_ROOT=$root"
             "TEMP=$tmp"
             "TMP=$tmp"
-            "VCPKG_DEFAULT_BINARY_CACHE=$cache"
+            "VCPKG_DEFAULT_BINARY_CACHE=$binaryCache"
+            "VCPKG_DOWNLOADS=$downloads"
+            "CARGO_HOME=$env:USERPROFILE\.cargo"
           ) | Add-Content $env:GITHUB_ENV
 
           if (!(Test-Path (Join-Path $root ".github\workflows\build windows.yml"))) {
@@ -102,7 +101,12 @@ jobs:
           }
 
           Write-Host "Build root: $root"
-          Write-Host "Short build directory created successfully."
+          Write-Host "vcpkg binary cache: $binaryCache"
+          Write-Host "vcpkg downloads: $downloads"
+
+      # -------------------------------------------------------
+      # 2. Toolchains
+      # -------------------------------------------------------
 
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
@@ -116,6 +120,16 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~\.cargo\registry
+            ~\.cargo\git
+          key: windows-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            windows-cargo-
 
       - name: Install build tools
         run: |
@@ -139,8 +153,20 @@ jobs:
 
           git config --global core.longpaths true
 
+          $parallel = [Environment]::ProcessorCount
+
+          if ($parallel -lt 2) {
+            $parallel = 2
+          }
+
+          "BUILD_PARALLEL=$parallel" | Add-Content $env:GITHUB_ENV
+          "CMAKE_BUILD_PARALLEL_LEVEL=$parallel" | Add-Content $env:GITHUB_ENV
+          "VCPKG_MAX_CONCURRENCY=$parallel" | Add-Content $env:GITHUB_ENV
+
+          Write-Host "Build parallelism: $parallel"
+
       # -------------------------------------------------------
-      # 2. Install latest stable official LLVM
+      # 3. Install latest stable official LLVM
       # -------------------------------------------------------
 
       - name: Install latest stable LLVM
@@ -174,9 +200,6 @@ jobs:
           }
 
           $version = $release.tag_name -replace '^llvmorg-',''
-
-          Write-Host "Latest LLVM: $version"
-          Write-Host "Release: $($release.html_url)"
 
           $asset = $release.assets |
             Where-Object {
@@ -322,7 +345,7 @@ jobs:
           $global:LASTEXITCODE = 0
 
       # -------------------------------------------------------
-      # 3. Checkout upstream Ladybird
+      # 4. Checkout upstream Ladybird
       # -------------------------------------------------------
 
       - name: Checkout Ladybird upstream
@@ -332,7 +355,14 @@ jobs:
 
           Set-Location $env:BUILD_ROOT
 
-          git clone https://github.com/LadybirdBrowser/ladybird.git ladybird
+          $requested = "${{ inputs.ref }}".Trim()
+
+          if ([string]::IsNullOrWhiteSpace($requested)) {
+            throw "Upstream ref cannot be empty."
+          }
+
+          git clone --filter=blob:none --no-checkout `
+            https://github.com/LadybirdBrowser/ladybird.git ladybird
 
           if ($LASTEXITCODE -ne 0) {
             throw "Ladybird clone failed."
@@ -340,19 +370,53 @@ jobs:
 
           Set-Location (Join-Path $env:BUILD_ROOT "ladybird")
 
-          git fetch --tags origin "${{ inputs.ref }}"
+          if ($requested -match '^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$') {
+            Write-Host "Detected commit SHA: $requested"
 
-          if ($LASTEXITCODE -ne 0) {
-            throw "Unable to fetch requested ref."
+            git fetch --depth=1 origin $requested
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Unable to fetch requested commit."
+            }
+
+            git checkout --detach FETCH_HEAD
+          } else {
+            $branchResult = git ls-remote --exit-code --heads origin "refs/heads/$requested" 2>$null
+
+            if ($LASTEXITCODE -eq 0 -and $branchResult) {
+              Write-Host "Detected upstream branch: $requested"
+
+              git fetch --depth=1 origin "refs/heads/$requested"
+
+              if ($LASTEXITCODE -ne 0) {
+                throw "Unable to fetch requested branch."
+              }
+
+              git checkout --detach FETCH_HEAD
+            } else {
+              $tagResult = git ls-remote --exit-code --tags origin "refs/tags/$requested" 2>$null
+
+              if ($LASTEXITCODE -ne 0 -or !$tagResult) {
+                throw "Requested ref is neither an existing branch, tag, nor commit: $requested"
+              }
+
+              Write-Host "Detected upstream tag: $requested"
+
+              git fetch --depth=1 origin "refs/tags/$requested"
+
+              if ($LASTEXITCODE -ne 0) {
+                throw "Unable to fetch requested tag."
+              }
+
+              git checkout --detach FETCH_HEAD
+            }
           }
-
-          git checkout --detach FETCH_HEAD
 
           if ($LASTEXITCODE -ne 0) {
             throw "Ladybird checkout failed."
           }
 
-          git submodule update --init --recursive
+          git submodule update --init --recursive --depth 1
 
           if ($LASTEXITCODE -ne 0) {
             throw "Submodule update failed."
@@ -360,13 +424,16 @@ jobs:
 
           $sha = (git rev-parse HEAD).Trim()
 
-          "LADYBIRD_SHA=$sha" | Add-Content $env:GITHUB_ENV
+          @(
+            "LADYBIRD_SHA=$sha"
+            "LADYBIRD_REQUESTED_REF=$requested"
+          ) | Add-Content $env:GITHUB_ENV
 
-          Write-Host "Requested ref: ${{ inputs.ref }}"
+          Write-Host "Requested ref: $requested"
           Write-Host "Actual commit: $sha"
 
       # -------------------------------------------------------
-      # 4. Windows compatibility patches
+      # 5. Windows compatibility patches
       # -------------------------------------------------------
 
       - name: Patch Windows CrashReport
@@ -488,7 +555,7 @@ jobs:
           Write-Host "FontSkia and CPU target patches verified."
 
       # -------------------------------------------------------
-      # 5. vcpkg
+      # 6. vcpkg baseline and bootstrap
       # -------------------------------------------------------
 
       - name: Read upstream vcpkg baseline
@@ -515,7 +582,8 @@ jobs:
 
           Set-Location $env:BUILD_ROOT
 
-          git clone https://github.com/microsoft/vcpkg.git vcpkg
+          git clone --filter=blob:none `
+            https://github.com/microsoft/vcpkg.git vcpkg
 
           if ($LASTEXITCODE -ne 0) {
             throw "vcpkg clone failed."
@@ -538,8 +606,11 @@ jobs:
           $vcpkgRoot = (Get-Location).Path
 
           "VCPKG_ROOT=$vcpkgRoot" | Add-Content $env:GITHUB_ENV
-
           $vcpkgRoot | Add-Content $env:GITHUB_PATH
+
+      # -------------------------------------------------------
+      # 7. dav1d MSVC overlay
+      # -------------------------------------------------------
 
       - name: Create dav1d MSVC overlay
         run: |
@@ -636,7 +707,297 @@ jobs:
           "VCPKG_OVERLAY_TRIPLETS=$triplets" | Add-Content $env:GITHUB_ENV
 
       # -------------------------------------------------------
-      # 6. Configure CMake
+      # 8. Read PDF.js configuration from selected upstream ref
+      # -------------------------------------------------------
+
+      - name: Read PDF.js upstream configuration
+        id: pdfjs
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $sourceRoot = Join-Path $env:BUILD_ROOT "ladybird"
+
+          $manifestFile = Join-Path $sourceRoot `
+            "Meta\CMake\vcpkg\overlay-ports\pdfjs\vcpkg.json"
+
+          $portfile = Join-Path $sourceRoot `
+            "Meta\CMake\vcpkg\overlay-ports\pdfjs\portfile.cmake"
+
+          if (!(Test-Path $manifestFile)) {
+            throw "Upstream PDF.js vcpkg.json not found."
+          }
+
+          if (!(Test-Path $portfile)) {
+            throw "Upstream PDF.js portfile.cmake not found."
+          }
+
+          $manifest = Get-Content $manifestFile -Raw | ConvertFrom-Json
+          $version = [string]$manifest.version
+
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw "PDF.js version missing from vcpkg.json."
+          }
+
+          $port = Get-Content $portfile -Raw
+
+          $urlMatch = [regex]::Match(
+            $port,
+            '(?s)URLS\s+"([^"]+)"'
+          )
+
+          $filenameMatch = [regex]::Match(
+            $port,
+            '(?s)FILENAME\s+"([^"]+)"'
+          )
+
+          $shaMatch = [regex]::Match(
+            $port,
+            '(?is)SHA512\s+([a-f0-9]{128})'
+          )
+
+          if (!$urlMatch.Success) {
+            throw "Unable to parse PDF.js URLS from portfile.cmake."
+          }
+
+          if (!$filenameMatch.Success) {
+            throw "Unable to parse PDF.js FILENAME from portfile.cmake."
+          }
+
+          if (!$shaMatch.Success) {
+            throw "Unable to parse PDF.js SHA512 from portfile.cmake."
+          }
+
+          $url = $urlMatch.Groups[1].Value.Replace('${VERSION}',$version)
+          $filename = $filenameMatch.Groups[1].Value.Replace('${VERSION}',$version)
+          $sha512 = $shaMatch.Groups[1].Value.ToLowerInvariant()
+
+          if ($url -notmatch '^https://') {
+            throw "PDF.js download URL must use HTTPS."
+          }
+
+          if ([IO.Path]::GetFileName($filename) -ne $filename) {
+            throw "Invalid PDF.js filename."
+          }
+
+          "PDFJS_VERSION=$version" | Add-Content $env:GITHUB_ENV
+          "PDFJS_URL=$url" | Add-Content $env:GITHUB_ENV
+          "PDFJS_FILENAME=$filename" | Add-Content $env:GITHUB_ENV
+          "PDFJS_SHA512=$sha512" | Add-Content $env:GITHUB_ENV
+
+          "version=$version" | Add-Content $env:GITHUB_OUTPUT
+          "filename=$filename" | Add-Content $env:GITHUB_OUTPUT
+
+          Write-Host "PDF.js version: $version"
+          Write-Host "PDF.js URL: $url"
+          Write-Host "PDF.js filename: $filename"
+          Write-Host "PDF.js SHA512: $sha512"
+
+      # -------------------------------------------------------
+      # 9. Generate cache key
+      # -------------------------------------------------------
+
+      - name: Generate vcpkg cache key
+        id: cache-key
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $sourceRoot = Join-Path $env:BUILD_ROOT "ladybird"
+
+          $files = @(
+            (Join-Path $sourceRoot "vcpkg.json"),
+            (Join-Path $sourceRoot "vcpkg-configuration.json"),
+            (Join-Path $env:VCPKG_OVERLAY_PORTS "dav1d\portfile.cmake"),
+            (Join-Path $env:VCPKG_OVERLAY_TRIPLETS "x64-windows.cmake")
+          )
+
+          $parts = @()
+
+          foreach ($file in $files) {
+            if (Test-Path $file -PathType Leaf) {
+              $hash = (Get-FileHash $file -Algorithm SHA256).Hash
+              $parts += "$file=$hash"
+            }
+          }
+
+          $parts += "baseline=$env:VCPKG_BASELINE"
+          $parts += "llvm=$env:LLVM_VERSION"
+          $parts += "triplet=x64-windows-release"
+
+          $text = $parts -join "`n"
+
+          $bytes = [Text.Encoding]::UTF8.GetBytes($text)
+          $sha = [Security.Cryptography.SHA256]::HashData($bytes)
+          $key = [Convert]::ToHexString($sha).ToLowerInvariant()
+
+          "hash=$key" | Add-Content $env:GITHUB_OUTPUT
+          "baseline=$env:VCPKG_BASELINE" | Add-Content $env:GITHUB_OUTPUT
+
+          Write-Host "vcpkg cache fingerprint: $key"
+
+      # -------------------------------------------------------
+      # 10. Restore vcpkg caches
+      # -------------------------------------------------------
+
+      - name: Cache vcpkg binary packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/lb/.vcpkg-binary-cache
+          key: windows-2025-vcpkg-binary-${{ steps.cache-key.outputs.baseline }}-${{ steps.cache-key.outputs.hash }}
+          restore-keys: |
+            windows-2025-vcpkg-binary-${{ steps.cache-key.outputs.baseline }}-
+
+      - name: Cache vcpkg downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/lb/vcpkg-downloads
+          key: windows-2025-vcpkg-downloads-${{ steps.pdfjs.outputs.version }}
+          restore-keys: |
+            windows-2025-vcpkg-downloads-
+
+      # -------------------------------------------------------
+      # 11. Download PDF.js with retries and SHA512 verification
+      # -------------------------------------------------------
+
+      - name: Prefetch PDF.js into vcpkg download cache
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $downloads = $env:VCPKG_DOWNLOADS
+          $filename = $env:PDFJS_FILENAME
+          $destination = Join-Path $downloads $filename
+          $expected = $env:PDFJS_SHA512
+
+          New-Item -ItemType Directory -Force -Path $downloads | Out-Null
+
+          function Test-PdfJsHash {
+            param([string]$Path)
+
+            if (!(Test-Path $Path -PathType Leaf)) {
+              return $false
+            }
+
+            $actual = (Get-FileHash $Path -Algorithm SHA512).Hash.ToLowerInvariant()
+            return ($actual -eq $expected)
+          }
+
+          if (Test-PdfJsHash $destination) {
+            Write-Host "PDF.js already exists in cache and SHA512 is valid."
+            return
+          }
+
+          if (Test-Path $destination) {
+            Remove-Item $destination -Force
+          }
+
+          $temporary = "$destination.download"
+
+          if (Test-Path $temporary) {
+            Remove-Item $temporary -Force
+          }
+
+          $downloaded = $false
+
+          # First: upstream URL with retries.
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Write-Host "Downloading PDF.js from upstream URL, attempt $attempt."
+
+              Invoke-WebRequest `
+                -Uri $env:PDFJS_URL `
+                -OutFile $temporary `
+                -Headers @{ "User-Agent" = "Ladybird-Windows-Build" } `
+                -TimeoutSec 300
+
+              if (Test-PdfJsHash $temporary) {
+                $downloaded = $true
+                break
+              }
+
+              Write-Warning "Downloaded PDF.js SHA512 mismatch."
+              Remove-Item $temporary -Force -ErrorAction SilentlyContinue
+            } catch {
+              Write-Warning "Original PDF.js download failed: $_"
+              Remove-Item $temporary -Force -ErrorAction SilentlyContinue
+            }
+
+            Start-Sleep -Seconds (5 * $attempt)
+          }
+
+          # Second: GitHub Release Assets API.
+          if (!$downloaded) {
+            $tag = "v$env:PDFJS_VERSION"
+
+            $headers = @{
+              "Accept" = "application/vnd.github+json"
+              "X-GitHub-Api-Version" = "2022-11-28"
+              "User-Agent" = "Ladybird-Windows-Build"
+            }
+
+            $releaseUrl = "https://api.github.com/repos/mozilla/pdf.js/releases/tags/$tag"
+
+            Write-Host "Trying GitHub Release Assets API: $releaseUrl"
+
+            $release = Invoke-RestMethod `
+              -Uri $releaseUrl `
+              -Headers $headers
+
+            $asset = $release.assets |
+              Where-Object {
+                $_.name -eq $filename
+              } |
+              Select-Object -First 1
+
+            if (!$asset) {
+              throw "PDF.js release asset not found: $filename"
+            }
+
+            $assetHeaders = @{
+              "Accept" = "application/octet-stream"
+              "X-GitHub-Api-Version" = "2022-11-28"
+              "User-Agent" = "Ladybird-Windows-Build"
+            }
+
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                Write-Host "Downloading PDF.js through Assets API, attempt $attempt."
+
+                Invoke-WebRequest `
+                  -Uri $asset.url `
+                  -OutFile $temporary `
+                  -Headers $assetHeaders `
+                  -TimeoutSec 300
+
+                if (Test-PdfJsHash $temporary) {
+                  $downloaded = $true
+                  break
+                }
+
+                Write-Warning "Assets API download SHA512 mismatch."
+                Remove-Item $temporary -Force -ErrorAction SilentlyContinue
+              } catch {
+                Write-Warning "Assets API download failed: $_"
+                Remove-Item $temporary -Force -ErrorAction SilentlyContinue
+              }
+
+              Start-Sleep -Seconds (5 * $attempt)
+            }
+          }
+
+          if (!$downloaded) {
+            throw "Unable to download a SHA512-valid PDF.js archive."
+          }
+
+          Move-Item $temporary $destination -Force
+
+          if (!(Test-PdfJsHash $destination)) {
+            throw "Final PDF.js SHA512 verification failed."
+          }
+
+          Write-Host "PDF.js verified and stored in vcpkg downloads cache."
+          Write-Host "File: $destination"
+
+      # -------------------------------------------------------
+      # 12. Configure CMake
       # -------------------------------------------------------
 
       - name: Configure Ladybird
@@ -692,7 +1053,7 @@ jobs:
           Write-Host "CMake configuration completed."
 
       # -------------------------------------------------------
-      # 7. Dynamic target discovery
+      # 13. Dynamic target discovery
       # -------------------------------------------------------
 
       - name: Discover runtime targets from upstream CMake
@@ -773,10 +1134,7 @@ jobs:
           }
 
           Write-Host "Upstream runtime applications:"
-
-          $runtimeNames | ForEach-Object {
-            Write-Host " - $_"
-          }
+          $runtimeNames | ForEach-Object { Write-Host " - $_" }
 
           $replyDir = Join-Path $buildRoot ".cmake\api\v1\reply"
 
@@ -797,7 +1155,6 @@ jobs:
           }
 
           $codemodelPath = Join-Path $replyDir $codemodelRef.jsonFile
-
           $codemodel = Get-Content $codemodelPath -Raw | ConvertFrom-Json
 
           $configuration = $codemodel.configurations | Select-Object -First 1
@@ -810,9 +1167,7 @@ jobs:
 
           foreach ($targetName in $runtimeNames) {
             $targetRef = $configuration.targets |
-              Where-Object {
-                $_.name -eq $targetName
-              } |
+              Where-Object { $_.name -eq $targetName } |
               Select-Object -First 1
 
             if (!$targetRef) {
@@ -820,7 +1175,6 @@ jobs:
             }
 
             $targetPath = Join-Path $replyDir $targetRef.jsonFile
-
             $targetJson = Get-Content $targetPath -Raw | ConvertFrom-Json
 
             if ($targetJson.type -ne "EXECUTABLE") {
@@ -870,11 +1224,10 @@ jobs:
           Write-Host "Runtime executable plan:"
           $manifest | Format-Table -AutoSize
 
-          # Do not test executable existence before compilation.
           Write-Host "Runtime targets discovered successfully."
 
       # -------------------------------------------------------
-      # 8. Verify compiler flags
+      # 14. Verify compiler flags
       # -------------------------------------------------------
 
       - name: Verify x86-64-v3 compile commands
@@ -932,7 +1285,7 @@ jobs:
           Write-Host "Verified $($entries.Count) compile commands."
 
       # -------------------------------------------------------
-      # 9. Build
+      # 15. Build
       # -------------------------------------------------------
 
       - name: Build Ladybird runtime targets
@@ -941,7 +1294,6 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
 
           $build = $env:LADYBIRD_BUILD_DIR
-
           $manifestFile = Join-Path $build "ladybird-runtime-targets.json"
 
           if (!(Test-Path $manifestFile)) {
@@ -960,10 +1312,7 @@ jobs:
           }
 
           Write-Host "Building upstream-discovered targets:"
-
-          $targets | ForEach-Object {
-            Write-Host " - $_"
-          }
+          $targets | ForEach-Object { Write-Host " - $_" }
 
           $arguments = @(
             "--build"
@@ -971,7 +1320,7 @@ jobs:
             "--config"
             "Release"
             "--parallel"
-            "4"
+            "$env:BUILD_PARALLEL"
             "--target"
           ) + $targets
 
@@ -986,7 +1335,7 @@ jobs:
           Write-Host "Build completed."
 
       # -------------------------------------------------------
-      # 10. Verify EXE files AFTER build
+      # 16. Verify EXE files AFTER build
       # -------------------------------------------------------
 
       - name: Verify build outputs
@@ -994,7 +1343,6 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $build = $env:LADYBIRD_BUILD_DIR
-
           $manifestFile = Join-Path $build "ladybird-runtime-targets.json"
 
           $manifest = @(Get-Content $manifestFile -Raw | ConvertFrom-Json)
@@ -1047,7 +1395,7 @@ jobs:
           Write-Host "All runtime executables verified."
 
       # -------------------------------------------------------
-      # 11. Stage runtime package
+      # 17. Stage runtime package
       # -------------------------------------------------------
 
       - name: Stage runtime package
@@ -1055,7 +1403,6 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $build = $env:LADYBIRD_BUILD_DIR
-
           $stage = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
 
           $bin = Join-Path $stage "bin"
@@ -1092,7 +1439,6 @@ jobs:
           }
 
           $manifestFile = Join-Path $build "ladybird-runtime-targets.json"
-
           $manifest = @(Get-Content $manifestFile -Raw | ConvertFrom-Json)
 
           foreach ($item in $manifest) {
@@ -1176,7 +1522,6 @@ jobs:
             } |
             ForEach-Object {
               $category = $_
-
               $target = Join-Path $bin $category.Name
 
               $plugins = @(
@@ -1218,7 +1563,6 @@ jobs:
 
           # ICU data.
           $cacheFile = Join-Path $build "CMakeCache.txt"
-
           $cache = Get-Content $cacheFile -Raw
 
           $match = [regex]::Match(
@@ -1257,7 +1601,7 @@ jobs:
           Write-Host "Runtime package staged."
 
       # -------------------------------------------------------
-      # 12. Verify package
+      # 18. Verify package layout
       # -------------------------------------------------------
 
       - name: Verify package layout
@@ -1265,11 +1609,9 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $root = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
-
           $bin = Join-Path $root "bin"
 
           $manifestFile = Join-Path $env:LADYBIRD_BUILD_DIR "ladybird-runtime-targets.json"
-
           $manifest = @(Get-Content $manifestFile -Raw | ConvertFrom-Json)
 
           foreach ($item in $manifest) {
@@ -1319,7 +1661,7 @@ jobs:
           Write-Host "Package layout verified."
 
       # -------------------------------------------------------
-      # 13. Runtime smoke test
+      # 19. Runtime smoke test
       # -------------------------------------------------------
 
       - name: Runtime smoke test
@@ -1327,9 +1669,7 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $root = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
-
           $bin = Join-Path $root "bin"
-
           $exe = Join-Path $bin $env:LADYBIRD_EXE_NAME
 
           if (!(Test-Path $exe -PathType Leaf)) {
@@ -1341,9 +1681,7 @@ jobs:
           Remove-Item Env:LADYBIRD_ICU_DATA -ErrorAction SilentlyContinue
 
           $env:PATH = "$bin;$env:PATH"
-
           $env:QT_PLUGIN_PATH = $bin
-
           $env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $bin "platforms"
 
           if ($env:ICU_MODE -eq "DAT") {
@@ -1377,7 +1715,7 @@ jobs:
           }
 
       # -------------------------------------------------------
-      # 14. Inventory
+      # 20. Inventory
       # -------------------------------------------------------
 
       - name: Generate package inventory
@@ -1391,9 +1729,7 @@ jobs:
           }
 
           $stage = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
-
           $output = Join-Path $env:BUILD_ROOT "dist"
-
           $upload = Join-Path $env:GITHUB_WORKSPACE "_upload"
 
           New-Item -ItemType Directory -Force -Path $output,$upload | Out-Null
@@ -1416,7 +1752,7 @@ jobs:
             -Force
 
       # -------------------------------------------------------
-      # 15. ZIP and SHA256
+      # 21. ZIP and SHA256
       # -------------------------------------------------------
 
       - name: Create ZIP and SHA256
@@ -1425,9 +1761,7 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $stage = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
-
           $dist = Join-Path $env:BUILD_ROOT "dist"
-
           $zip = Join-Path $dist "Ladybird-Windows-x64.zip"
 
           if (!(Test-Path $stage -PathType Container)) {
@@ -1485,7 +1819,7 @@ jobs:
           }
 
       # -------------------------------------------------------
-      # 16. Upload artifact
+      # 22. Upload artifact
       # -------------------------------------------------------
 
       - name: Upload Windows x64 package
@@ -1510,7 +1844,7 @@ jobs:
           retention-days: 14
 
       # -------------------------------------------------------
-      # 17. Optional GitHub pre-release
+      # 23. Optional GitHub pre-release
       # -------------------------------------------------------
 
       - name: Publish GitHub pre-release
