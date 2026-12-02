@@ -1,4 +1,3 @@
-
 name: Build Ladybird Windows x64
 
 on:
@@ -545,8 +544,8 @@ jobs:
           Write-Host "Selected vcpkg baseline: $baseline"
 
       # -------------------------------------------------------
-      # 7. Fetch exact vcpkg baseline WITHOUT partial clone
-      # This avoids promisor remote lazy-fetch failures.
+      # 7. Full vcpkg clone and exact baseline checkout
+      # No shallow clone and no partial clone.
       # -------------------------------------------------------
 
       - name: Checkout and bootstrap vcpkg
@@ -558,40 +557,67 @@ jobs:
 
           $vcpkgRoot = Join-Path $env:BUILD_ROOT "vcpkg"
 
-          New-Item -ItemType Directory -Force -Path $vcpkgRoot | Out-Null
+          if (Test-Path $vcpkgRoot) {
+            Remove-Item $vcpkgRoot -Recurse -Force
+          }
 
-          Set-Location $vcpkgRoot
-
-          git init
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg git init failed." }
-
-          git remote add origin https://github.com/microsoft/vcpkg.git
-          if ($LASTEXITCODE -ne 0) { throw "Adding vcpkg remote failed." }
-
-          $fetched = $false
+          $cloned = $false
 
           for ($attempt = 1; $attempt -le 4; $attempt++) {
-            Write-Host "Fetching vcpkg baseline $env:VCPKG_BASELINE (attempt $attempt)."
+            Write-Host "Full vcpkg clone attempt $attempt."
 
-            # IMPORTANT:
-            # Do not use --filter=blob:none here.
-            # The fetched commit must contain its complete file tree.
-            git -c protocol.version=2 fetch --depth=1 origin $env:VCPKG_BASELINE
+            if (Test-Path $vcpkgRoot) {
+              Remove-Item $vcpkgRoot -Recurse -Force
+            }
+
+            git -c http.version=HTTP/1.1 clone https://github.com/microsoft/vcpkg.git $vcpkgRoot
 
             if ($LASTEXITCODE -eq 0) {
-              $fetched = $true
+              $cloned = $true
               break
             }
 
-            Write-Warning "vcpkg fetch failed. Retrying."
-            Start-Sleep -Seconds (10 * $attempt)
+            Write-Warning "Full vcpkg clone failed. Retrying."
+            Start-Sleep -Seconds (15 * $attempt)
           }
 
-          if (!$fetched) {
-            throw "Unable to fetch vcpkg baseline after 4 attempts."
+          if (!$cloned) {
+            throw "Unable to perform a full vcpkg clone after 4 attempts."
           }
 
-          git checkout --detach FETCH_HEAD
+          Set-Location $vcpkgRoot
+
+          $baseline = $env:VCPKG_BASELINE
+
+          if ($baseline -notmatch '^[0-9a-fA-F]{40}$') {
+            throw "Invalid vcpkg baseline: $baseline"
+          }
+
+          $baselineExists = $false
+
+          git cat-file -e "$baseline^{commit}" 2>$null
+
+          if ($LASTEXITCODE -eq 0) {
+            $baselineExists = $true
+          }
+
+          if (!$baselineExists) {
+            Write-Host "Baseline not present in default branch history; fetching exact commit."
+
+            git fetch origin $baseline
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Unable to fetch vcpkg baseline commit: $baseline"
+            }
+
+            git cat-file -e "$baseline^{commit}"
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Fetched vcpkg baseline commit is incomplete."
+            }
+          }
+
+          git checkout --detach $baseline
 
           if ($LASTEXITCODE -ne 0) {
             throw "vcpkg baseline checkout failed."
@@ -599,8 +625,12 @@ jobs:
 
           $actual = (git rev-parse HEAD).Trim()
 
-          if ($actual -ne $env:VCPKG_BASELINE) {
-            throw "vcpkg baseline mismatch. Expected $env:VCPKG_BASELINE, got $actual"
+          if ($actual -ne $baseline) {
+            throw "vcpkg baseline mismatch. Expected $baseline, got $actual"
+          }
+
+          if ((git rev-parse --is-shallow-repository).Trim() -ne "false") {
+            throw "vcpkg repository is unexpectedly shallow."
           }
 
           if (Test-Path ".git\objects\info\alternates") {
@@ -611,6 +641,13 @@ jobs:
             throw "Unexpected promisor repository detected."
           }
 
+          git fsck --connectivity-only
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "vcpkg Git object connectivity check failed."
+          }
+
+          Write-Host "Full vcpkg repository verified."
           Write-Host "vcpkg baseline checked out: $actual"
 
           .\bootstrap-vcpkg.bat -disableMetrics
