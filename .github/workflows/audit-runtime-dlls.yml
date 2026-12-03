@@ -44,6 +44,8 @@ jobs:
 
           $zip = Join-Path $env:RUNNER_TEMP "ladybird-artifact\Ladybird-Windows-x64.zip"
           $root = Join-Path $env:RUNNER_TEMP "Ladybird-Windows-x64"
+          $bin = Join-Path $root "bin"
+          $exe = Join-Path $bin "ladybird.exe"
 
           if (!(Test-Path $zip -PathType Leaf)) {
             throw "Ladybird ZIP not found: $zip"
@@ -55,20 +57,18 @@ jobs:
 
           Expand-Archive -LiteralPath $zip -DestinationPath $root -Force
 
-          $bin = Join-Path $root "bin"
-          $exe = Join-Path $bin "ladybird.exe"
-
           if (!(Test-Path $bin -PathType Container)) {
-            throw "bin directory not found."
+            throw "Package bin directory not found."
           }
 
           if (!(Test-Path $exe -PathType Leaf)) {
-            throw "ladybird.exe not found."
+            throw "ladybird.exe not found: $exe"
           }
 
+          "LADYBIRD_AUDIT_ROOT=$root" | Add-Content $env:GITHUB_ENV
           "LADYBIRD_AUDIT_BIN=$bin" | Add-Content $env:GITHUB_ENV
 
-          Write-Host "Package: $root"
+          Write-Host "Package root: $root"
           Write-Host "Binary directory: $bin"
           Write-Host "Executable: $exe"
 
@@ -146,8 +146,10 @@ jobs:
           Write-Host "PE files found: $($files.Count)"
 
           $byName = @{}
+
           foreach ($file in $files) {
             $key = $file.Name.ToLowerInvariant()
+
             if (!$byName.ContainsKey($key)) {
               $byName[$key] = $file.FullName
             }
@@ -284,6 +286,7 @@ jobs:
                       Chain = $chain
                     })
                   }
+
                   continue
                 }
 
@@ -310,6 +313,7 @@ jobs:
 
           $summary.Add("WINDOWS USER32 / GDI32 DEPENDENCIES")
           $summary.Add("------------------------------------")
+
           foreach ($hit in $systemChains | Sort-Object) {
             $summary.Add("FOUND: $hit")
           }
@@ -317,6 +321,7 @@ jobs:
           $summary.Add("")
           $summary.Add("VC++ RUNTIME NOT BUNDLED")
           $summary.Add("------------------------------------")
+
           foreach ($hit in $vcChains | Sort-Object) {
             $summary.Add("HOST RUNTIME: $hit")
           }
@@ -324,6 +329,7 @@ jobs:
           $summary.Add("")
           $summary.Add("UNRESOLVED DLL DEPENDENCIES")
           $summary.Add("------------------------------------")
+
           foreach ($dll in $missing | Sort-Object) {
             $summary.Add("MISSING: $dll")
           }
@@ -331,6 +337,7 @@ jobs:
           $summary.Add("")
           $summary.Add("MISSING DEPENDENCY CHAINS")
           $summary.Add("------------------------------------")
+
           foreach ($chain in $missingChains | Sort-Object) {
             $summary.Add($chain)
           }
@@ -338,6 +345,7 @@ jobs:
           $summary.Add("")
           $summary.Add("DUMPBIN ERRORS")
           $summary.Add("------------------------------------")
+
           foreach ($errorText in $errors) {
             $summary.Add($errorText)
           }
@@ -414,7 +422,132 @@ jobs:
           Get-Content (Join-Path $reportDir "VC-RUNTIME-REPORT.txt")
 
       # ------------------------------------------------------------
-      # 6. Startup and IPC diagnostics
+      # 6. Prepare runtime environment
+      # ------------------------------------------------------------
+
+      - name: Prepare Ladybird runtime environment
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $root = $env:LADYBIRD_AUDIT_ROOT
+          $bin = $env:LADYBIRD_AUDIT_BIN
+          $reportDir = Join-Path $env:RUNNER_TEMP "ladybird-runtime-audit"
+
+          New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
+
+          if (!(Test-Path $root -PathType Container)) {
+            throw "Package root is unavailable."
+          }
+
+          if (!(Test-Path $bin -PathType Container)) {
+            throw "Package bin directory is unavailable."
+          }
+
+          $exe = Join-Path $bin "ladybird.exe"
+
+          if (!(Test-Path $exe -PathType Leaf)) {
+            throw "ladybird.exe not found."
+          }
+
+          # --------------------------------------------------------
+          # ICU detection
+          # --------------------------------------------------------
+
+          # Same package layout as the upstream build workflow:
+          # DAT: share\Lagom\icu\*.dat
+          # DLL: bin\icudt*.dll
+
+          $icuDir = Join-Path $root "share\Lagom\icu"
+
+          $icuDat = @()
+
+          if (Test-Path $icuDir -PathType Container) {
+            $icuDat = @(
+              Get-ChildItem $icuDir -File -Filter "*.dat" |
+                Sort-Object Name
+            )
+          }
+
+          $icuDataDlls = @(
+            Get-ChildItem $bin -File -Filter "icudt*.dll" |
+              Sort-Object Name
+          )
+
+          $icuMode = ""
+          $icuDataPath = ""
+
+          if ($icuDat.Count -gt 0) {
+            $icuMode = "DAT"
+
+            if ($icuDat.Count -gt 1) {
+              Write-Warning "Multiple ICU DAT files found. Using the first file."
+            }
+
+            $icuDataPath = $icuDat[0].FullName
+
+            "LADYBIRD_ICU_DATA=$icuDataPath" |
+              Add-Content $env:GITHUB_ENV
+
+            Write-Host "ICU mode: DAT"
+            Write-Host "ICU data: $icuDataPath"
+          }
+          elseif ($icuDataDlls.Count -gt 0) {
+            $icuMode = "DLL"
+
+            Write-Host "ICU mode: DLL"
+
+            foreach ($dll in $icuDataDlls) {
+              Write-Host "ICU data DLL: $($dll.FullName)"
+            }
+          }
+          else {
+            throw "Neither ICU DAT nor icudt*.dll was found in the build artifact."
+          }
+
+          # --------------------------------------------------------
+          # Match upstream runtime smoke-test environment
+          # --------------------------------------------------------
+
+          $platforms = Join-Path $bin "platforms"
+
+          if (!(Test-Path $platforms -PathType Container)) {
+            throw "Qt platforms directory not found: $platforms"
+          }
+
+          "LADYBIRD_RUNTIME_ROOT=$root" | Add-Content $env:GITHUB_ENV
+          "ICU_MODE=$icuMode" | Add-Content $env:GITHUB_ENV
+          "ICU_DATA_PATH=$icuDataPath" | Add-Content $env:GITHUB_ENV
+
+          "PATH=$bin;$env:PATH" | Add-Content $env:GITHUB_ENV
+          "QT_PLUGIN_PATH=$bin" | Add-Content $env:GITHUB_ENV
+          "QT_QPA_PLATFORM_PLUGIN_PATH=$platforms" |
+            Add-Content $env:GITHUB_ENV
+
+          $report = @(
+            "LADYBIRD RUNTIME ENVIRONMENT"
+            "============================"
+            "Package root: $root"
+            "Binary directory: $bin"
+            "Executable: $exe"
+            "Working directory: $root"
+            "ICU mode: $icuMode"
+            "ICU DAT path: $icuDataPath"
+            "ICU data DLL count: $($icuDataDlls.Count)"
+            "QT_PLUGIN_PATH: $bin"
+            "QT_QPA_PLATFORM_PLUGIN_PATH: $platforms"
+            "PATH prefix: $bin"
+          )
+
+          $report | Set-Content `
+            (Join-Path $reportDir "RUNTIME-ENVIRONMENT.txt") `
+            -Encoding utf8
+
+          Get-Content (Join-Path $reportDir "RUNTIME-ENVIRONMENT.txt")
+
+      # ------------------------------------------------------------
+      # 7. Startup and IPC diagnostics
       # ------------------------------------------------------------
 
       - name: Launch Ladybird and diagnose IPC startup chain
@@ -428,6 +561,7 @@ jobs:
           $dir = Join-Path $env:RUNNER_TEMP "ladybird-runtime-audit"
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
+          $root = $env:LADYBIRD_RUNTIME_ROOT
           $bin = $env:LADYBIRD_AUDIT_BIN
           $exe = if ($bin) { Join-Path $bin "ladybird.exe" } else { "" }
 
@@ -462,6 +596,9 @@ jobs:
           $lines.Add("LADYBIRD IPC STARTUP DIAGNOSTIC")
           $lines.Add("================================")
           $lines.Add("Executable: $exe")
+          $lines.Add("Working directory: $root")
+          $lines.Add("ICU mode: $env:ICU_MODE")
+          $lines.Add("ICU data: $env:ICU_DATA_PATH")
           $lines.Add("Start UTC: $($startedAt.ToUniversalTime().ToString('o'))")
           $lines.Add("")
 
@@ -469,6 +606,47 @@ jobs:
             if (!(Test-Path $exe -PathType Leaf)) {
               throw "ladybird.exe not found: $exe"
             }
+
+            if (!(Test-Path $root -PathType Container)) {
+              throw "Package root not found: $root"
+            }
+
+            # Remove inherited values that may point to another ICU build.
+            Remove-Item Env:ICU_DATA -ErrorAction SilentlyContinue
+
+            # Explicitly reproduce upstream build smoke-test environment.
+            $env:PATH = "$bin;$env:PATH"
+            $env:QT_PLUGIN_PATH = $bin
+            $env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $bin "platforms"
+
+            if ($env:ICU_MODE -eq "DAT") {
+              if (!(Test-Path $env:ICU_DATA_PATH -PathType Leaf)) {
+                throw "ICU DAT file is missing: $env:ICU_DATA_PATH"
+              }
+
+              $env:LADYBIRD_ICU_DATA = $env:ICU_DATA_PATH
+            }
+            elseif ($env:ICU_MODE -eq "DLL") {
+              Remove-Item Env:LADYBIRD_ICU_DATA -ErrorAction SilentlyContinue
+
+              $icuDlls = @(
+                Get-ChildItem $bin -File -Filter "icudt*.dll"
+              )
+
+              if ($icuDlls.Count -eq 0) {
+                throw "ICU DLL mode selected, but no icudt*.dll exists."
+              }
+            }
+            else {
+              throw "Unknown ICU mode: $env:ICU_MODE"
+            }
+
+            $lines.Add("Runtime environment configured.")
+            $lines.Add("PATH: $env:PATH")
+            $lines.Add("QT_PLUGIN_PATH: $env:QT_PLUGIN_PATH")
+            $lines.Add("QT_QPA_PLATFORM_PLUGIN_PATH: $env:QT_QPA_PLATFORM_PLUGIN_PATH")
+            $lines.Add("LADYBIRD_ICU_DATA: $env:LADYBIRD_ICU_DATA")
+            $lines.Add("")
 
             # Supplementary WMI process lifecycle events.
             try {
@@ -489,11 +667,10 @@ jobs:
               $lines.Add($_.Exception.Message)
             }
 
-            # Use file redirection. Do not use PowerShell ScriptBlocks
-            # inside .NET DataReceivedEventHandler callbacks.
+            # Start from package root, matching build workflow smoke test.
             $p = Start-Process `
               -FilePath $exe `
-              -WorkingDirectory $bin `
+              -WorkingDirectory $root `
               -PassThru `
               -RedirectStandardOutput $stdout `
               -RedirectStandardError $stderr
@@ -520,7 +697,6 @@ jobs:
             $until = (Get-Date).AddSeconds(30)
 
             while ((Get-Date) -lt $until) {
-              # Consume WMI events if available.
               foreach ($source in @("LBStart", "LBStop")) {
                 foreach ($ev in @(Get-Event -SourceIdentifier $source -ErrorAction SilentlyContinue)) {
                   $w = $ev.SourceEventArgs.NewEvent
@@ -546,10 +722,11 @@ jobs:
                 }
               }
 
-              # Discover descendants recursively from process snapshots.
+              # Discover child processes recursively.
               $current = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
 
               $changed = $true
+
               while ($changed) {
                 $changed = $false
 
@@ -617,12 +794,10 @@ jobs:
             $lines.Add("RequestServer process count: $($requestServer.Count)")
             $lines.Add("")
 
-            # Save process tree.
             $tracked.Values |
               Sort-Object ProcessId |
               Export-Csv $procCsv -NoTypeInformation -Encoding utf8
 
-            # Save lifecycle events.
             $life = [System.Collections.Generic.List[object]]::new()
 
             foreach ($e in $starts) {
@@ -651,8 +826,8 @@ jobs:
               Sort-Object TimeUtc |
               Export-Csv $lifeCsv -NoTypeInformation -Encoding utf8
 
-            # Record helper process details.
             $ep = [System.Collections.Generic.List[string]]::new()
+
             $ep.Add("HUB AND REQUESTSERVER PROCESS DETAILS")
             $ep.Add("======================================")
 
@@ -705,6 +880,7 @@ jobs:
               $lines.Add("IPC RESULT: REQUESTSERVER_IPC_FAILURE")
             }
             elseif ($allLogText -match '(?i)Failed to receive message_id') {
+              $ipcFailure = $true
               $lines.Add("IPC RESULT: IPC_RESPONSE_FAILURE_REPORTED")
             }
             else {
@@ -717,6 +893,7 @@ jobs:
 
             # Collect Windows application crash events.
             $crash = [System.Collections.Generic.List[string]]::new()
+
             $crash.Add("WINDOWS APPLICATION CRASH EVENTS")
             $crash.Add("=================================")
 
@@ -751,7 +928,7 @@ jobs:
 
             $crash | Set-Content $crashTxt -Encoding utf8
 
-            # Determine the actual startup result.
+            # Determine actual startup result.
             if ($ipcFailure) {
               $startupStatus = "REQUESTSERVER_IPC_FAILURE"
             }
@@ -785,7 +962,6 @@ jobs:
             $lines.Add($diagnosticError)
           }
           finally {
-            # Stop remaining root process tree.
             if ($p) {
               try {
                 $p.Refresh()
@@ -821,7 +997,6 @@ jobs:
             $lines | Set-Content $summaryPath -Encoding utf8
           }
 
-          # Always publish machine-readable outputs before failing the step.
           "root_exited=$($rootExited.ToString().ToLowerInvariant())" |
             Add-Content $env:GITHUB_OUTPUT
 
@@ -859,7 +1034,7 @@ jobs:
           }
 
       # ------------------------------------------------------------
-      # 7. Final validation
+      # 8. Final validation
       # ------------------------------------------------------------
 
       - name: Final audit validation
@@ -903,7 +1078,7 @@ jobs:
           }
 
           if ($env:IPC_FAILURE -eq "true") {
-            $failures.Add("RequestServer IPC failure detected in startup logs.")
+            $failures.Add("IPC failure detected in startup logs.")
           }
 
           if ($env:ROOT_EXITED -eq "true") {
@@ -913,9 +1088,11 @@ jobs:
           if ($failures.Count -gt 0) {
             Write-Host ""
             Write-Host "AUDIT FAILED:"
+
             foreach ($failure in $failures) {
               Write-Host "- $failure"
             }
+
             throw "Ladybird Windows runtime audit failed."
           }
 
@@ -925,7 +1102,7 @@ jobs:
           Write-Host "This does not establish full browser functionality or IPC handshake correctness."
 
       # ------------------------------------------------------------
-      # 8. Upload reports even when previous steps fail
+      # 9. Upload reports even when previous steps fail
       # ------------------------------------------------------------
 
       - name: Upload complete runtime audit reports
