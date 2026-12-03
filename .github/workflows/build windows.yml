@@ -729,57 +729,6 @@ jobs:
       # 8. Windows compatibility patches
       # -------------------------------------------------------
 
-      - name: Patch Windows CrashReport
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          $file = Join-Path $env:BUILD_ROOT "ladybird\Libraries\LibWebView\CrashReport.cpp"
-
-          if (!(Test-Path $file)) {
-            throw "CrashReport.cpp not found."
-          }
-
-          $source = Get-Content $file -Raw
-
-          $oldGlobal = 'static DisableSandbox s_disable_sandbox { DisableSandbox::No };'
-
-          $newGlobal = @'
-          #if !defined(AK_OS_WINDOWS)
-          static DisableSandbox s_disable_sandbox { DisableSandbox::No };
-          #endif
-          '@.Trim()
-
-          if ($source.Contains($oldGlobal)) {
-            $source = $source.Replace($oldGlobal,$newGlobal)
-          } elseif ($source -notmatch '(?s)#if !defined\(AK_OS_WINDOWS\).*?s_disable_sandbox') {
-            throw "CrashReport global patch anchor not found."
-          }
-
-          $pattern = '(?s)void CrashReport::set_sandbox_is_disabled\(DisableSandbox disable_sandbox\)\s*\{\s*s_disable_sandbox = disable_sandbox;\s*\}'
-
-          $replacement = @'
-          void CrashReport::set_sandbox_is_disabled(DisableSandbox disable_sandbox)
-          {
-          #if !defined(AK_OS_WINDOWS)
-              s_disable_sandbox = disable_sandbox;
-          #else
-              (void)disable_sandbox;
-          #endif
-          }
-          '@.Trim()
-
-          $regex = [regex]::new($pattern)
-
-          if ($regex.Matches($source).Count -eq 1) {
-            $source = $regex.Replace($source,$replacement,1)
-          } elseif ($source -notmatch '(?s)void CrashReport::set_sandbox_is_disabled.*?#else\s*\(void\)disable_sandbox;') {
-            throw "CrashReport function patch anchor not found."
-          }
-
-          [IO.File]::WriteAllText($file,$source,[Text.UTF8Encoding]::new($false))
-
-          Write-Host "CrashReport patch verified."
-
       - name: Patch FontSkia and CPU target
         run: |
           $ErrorActionPreference = "Stop"
