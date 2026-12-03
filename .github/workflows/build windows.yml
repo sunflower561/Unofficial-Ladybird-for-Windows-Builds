@@ -1,3 +1,4 @@
+
 name: Build Ladybird Windows x64
 
 on:
@@ -33,6 +34,7 @@ jobs:
       VCPKG_DEFAULT_HOST_TRIPLET: x64-windows
       RUSTFLAGS: "-C target-cpu=x86-64-v3"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
+      RUSTUP_TOOLCHAIN: stable
 
     defaults:
       run:
@@ -101,8 +103,42 @@ jobs:
         with:
           arch: x64
 
-      - name: Setup Rust
+      - name: Setup latest stable Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Update Rust stable toolchain
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          if ($LASTEXITCODE -ne 0) {
+            throw "Rust stable installation failed."
+          }
+
+          rustup update stable
+          if ($LASTEXITCODE -ne 0) {
+            throw "Rust stable update failed."
+          }
+
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unable to set Rust stable as default."
+          }
+
+          "RUSTUP_TOOLCHAIN=stable" | Add-Content $env:GITHUB_ENV
+
+          rustc +stable -vV
+          if ($LASTEXITCODE -ne 0) {
+            throw "Rust compiler verification failed."
+          }
+
+          cargo +stable --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cargo verification failed."
+          }
+
+          Write-Host "Rust stable toolchain is installed and selected."
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -135,8 +171,8 @@ jobs:
           cmake --version
           ninja --version
           git --version
-          rustc -vV
-          cargo --version
+          rustc +stable -vV
+          cargo +stable --version
           python --version
 
           $parallel = [Environment]::ProcessorCount
@@ -153,6 +189,7 @@ jobs:
 
       # -------------------------------------------------------
       # 3. Install latest stable official LLVM
+      # KEEP THIS SECTION UNCHANGED
       # -------------------------------------------------------
 
       - name: Install latest stable LLVM
@@ -299,6 +336,263 @@ jobs:
 
           Write-Host "LLVM $version installed and verified."
 
+      # -------------------------------------------------------
+      # 4. Install latest stable NASM
+      # Official NASM release page is used to discover version.
+      # -------------------------------------------------------
+
+      - name: Install latest stable NASM
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+
+          $page = Invoke-WebRequest `
+            -Uri "https://www.nasm.us/" `
+            -Headers @{ "User-Agent" = "Ladybird-Windows-Build" } `
+            -TimeoutSec 120
+
+          $html = [string]$page.Content
+
+          $match = [regex]::Match(
+            $html,
+            '(?is)Stable\s*</[^>]+>\s*<[^>]+>\s*(\d+\.\d+(?:\.\d+)?)'
+          )
+
+          if (!$match.Success) {
+            $match = [regex]::Match(
+              $html,
+              '(?is)Stable.{0,160}?(\d+\.\d+(?:\.\d+)?)'
+            )
+          }
+
+          if (!$match.Success) {
+            throw "Unable to discover latest stable NASM version from the official website."
+          }
+
+          $version = $match.Groups[1].Value
+
+          if ($version -notmatch '^\d+\.\d+(?:\.\d+)?$') {
+            throw "Invalid NASM version: $version"
+          }
+
+          $archiveName = "nasm-$version-win64.zip"
+          $archiveUrl = "https://www.nasm.us/pub/nasm/releasebuilds/$version/win64/$archiveName"
+          $archivePath = Join-Path $env:RUNNER_TEMP $archiveName
+          $installRoot = Join-Path $env:RUNNER_TEMP "nasm"
+
+          Write-Host "Latest stable NASM: $version"
+          Write-Host "Downloading: $archiveUrl"
+
+          Invoke-WebRequest `
+            -Uri $archiveUrl `
+            -OutFile $archivePath `
+            -Headers @{ "User-Agent" = "Ladybird-Windows-Build" } `
+            -TimeoutSec 300
+
+          if (!(Test-Path $archivePath -PathType Leaf)) {
+            throw "NASM archive download failed."
+          }
+
+          if (Test-Path $installRoot) {
+            Remove-Item $installRoot -Recurse -Force
+          }
+
+          New-Item -ItemType Directory -Force -Path $installRoot | Out-Null
+
+          Expand-Archive -Path $archivePath -DestinationPath $installRoot -Force
+
+          $nasmExe = Get-ChildItem $installRoot -Recurse -File -Filter "nasm.exe" |
+            Select-Object -First 1
+
+          if (!$nasmExe) {
+            throw "nasm.exe was not found in the official archive."
+          }
+
+          $nasmBin = $nasmExe.Directory.FullName
+
+          $nasmVersionOutput = (& $nasmExe.FullName -v | Out-String)
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "NASM version command failed."
+          }
+
+          Write-Host $nasmVersionOutput
+
+          if ($nasmVersionOutput -notmatch [regex]::Escape($version)) {
+            throw "NASM installed version does not match the official release version."
+          }
+
+          @(
+            "NASM_VERSION=$version"
+            "NASM_BIN=$nasmBin"
+            "NASM_EXE=$($nasmExe.FullName)"
+          ) | Add-Content $env:GITHUB_ENV
+
+          $nasmBin | Add-Content $env:GITHUB_PATH
+
+          Write-Host "NASM $version installed and verified."
+
+      # -------------------------------------------------------
+      # 5. Install latest stable pkgconf / pkg-config
+      # Official pkgconf GitHub release + SHA256 verification.
+      # -------------------------------------------------------
+
+      - name: Install latest stable pkgconf
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+
+          $headers = @{
+            "Accept" = "application/vnd.github+json"
+            "X-GitHub-Api-Version" = "2022-11-28"
+            "User-Agent" = "Ladybird-Windows-Build"
+          }
+
+          $release = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/pkgconf/pkgconf/releases/latest" `
+            -Headers $headers
+
+          if (!$release -or $release.draft -or $release.prerelease) {
+            throw "Unable to retrieve a stable pkgconf release."
+          }
+
+          $version = [string]$release.tag_name -replace '^pkgconf-',''
+
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid pkgconf release version: $version"
+          }
+
+          $asset = $release.assets |
+            Where-Object { $_.name -eq "pkgconf-x64-$version.msi" } |
+            Select-Object -First 1
+
+          if (!$asset) {
+            throw "Official pkgconf x64 MSI not found."
+          }
+
+          if ([string]::IsNullOrWhiteSpace($asset.digest)) {
+            throw "pkgconf release SHA256 digest missing."
+          }
+
+          $expectedHash = $asset.digest -replace '^sha256:',''
+
+          if ($expectedHash -notmatch '^[a-fA-F0-9]{64}$') {
+            throw "Invalid pkgconf SHA256 digest."
+          }
+
+          $installer = Join-Path $env:RUNNER_TEMP $asset.name
+
+          Invoke-WebRequest `
+            -Uri $asset.browser_download_url `
+            -OutFile $installer `
+            -Headers @{ "User-Agent" = "Ladybird-Windows-Build" } `
+            -TimeoutSec 300
+
+          $actualHash = (Get-FileHash $installer -Algorithm SHA256).Hash
+
+          if ($actualHash -ine $expectedHash) {
+            throw "pkgconf MSI SHA256 verification failed."
+          }
+
+          $msiLog = Join-Path $env:RUNNER_TEMP "pkgconf-install.log"
+
+          $arguments = @(
+            "/i"
+            "`"$installer`""
+            "/qn"
+            "/norestart"
+            "/L*v"
+            "`"$msiLog`""
+          )
+
+          $process = Start-Process `
+            -FilePath "$env:SystemRoot\System32\msiexec.exe" `
+            -ArgumentList $arguments `
+            -Wait `
+            -PassThru
+
+          if ($process.ExitCode -notin @(0,3010)) {
+            if (Test-Path $msiLog) {
+              Get-Content $msiLog -Tail 100
+            }
+
+            throw "pkgconf installation failed: $($process.ExitCode)"
+          }
+
+          $candidatePaths = @(
+            (Join-Path $env:ProgramFiles "pkgconf\bin\pkgconf.exe"),
+            (Join-Path $env:ProgramFiles "pkgconf\pkgconf.exe"),
+            (Join-Path $env:ProgramFiles "pkgconf.exe"),
+            (Join-Path ${env:ProgramFiles(x86)} "pkgconf\bin\pkgconf.exe"),
+            (Join-Path ${env:ProgramFiles(x86)} "pkgconf\pkgconf.exe")
+          )
+
+          $pkgconfExe = $null
+
+          foreach ($candidate in $candidatePaths) {
+            if (Test-Path $candidate -PathType Leaf) {
+              $pkgconfExe = $candidate
+              break
+            }
+          }
+
+          if (!$pkgconfExe) {
+            $searchRoots = @(
+              $env:ProgramFiles,
+              ${env:ProgramFiles(x86)}
+            ) | Where-Object { $_ -and (Test-Path $_) }
+
+            foreach ($searchRoot in $searchRoots) {
+              $found = Get-ChildItem $searchRoot `
+                -Recurse `
+                -File `
+                -Filter "pkgconf.exe" `
+                -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+
+              if ($found) {
+                $pkgconfExe = $found.FullName
+                break
+              }
+            }
+          }
+
+          if (!$pkgconfExe) {
+            if (Test-Path $msiLog) {
+              Get-Content $msiLog -Tail 100
+            }
+
+            throw "Unable to locate installed pkgconf.exe."
+          }
+
+          $pkgconfBin = Split-Path $pkgconfExe -Parent
+
+          $versionOutput = (& $pkgconfExe --version | Out-String)
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "pkgconf version command failed."
+          }
+
+          Write-Host $versionOutput
+
+          if ($versionOutput.Trim() -ne $version) {
+            throw "pkgconf installed version mismatch. Expected $version."
+          }
+
+          @(
+            "PKGCONF_VERSION=$version"
+            "PKGCONF_BIN=$pkgconfBin"
+            "PKGCONF_EXE=$pkgconfExe"
+          ) | Add-Content $env:GITHUB_ENV
+
+          $pkgconfBin | Add-Content $env:GITHUB_PATH
+
+          Write-Host "pkgconf $version installed and verified."
+
+      # -------------------------------------------------------
+      # 6. Verify compiler and build toolchain
+      # -------------------------------------------------------
+
       - name: Verify compiler toolchain
         run: |
           $ErrorActionPreference = "Stop"
@@ -313,13 +607,32 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "lld-link verification failed." }
 
           cl
-          rustc -vV
-          cargo --version
+
+          rustc +stable -vV
+          if ($LASTEXITCODE -ne 0) { throw "Rust stable verification failed." }
+
+          cargo +stable --version
+          if ($LASTEXITCODE -ne 0) { throw "Cargo stable verification failed." }
+
+          & $env:NASM_EXE -v
+          if ($LASTEXITCODE -ne 0) { throw "NASM verification failed." }
+
+          & $env:PKGCONF_EXE --version
+          if ($LASTEXITCODE -ne 0) { throw "pkgconf verification failed." }
+
+          cmake --version
+          ninja --version
+          python --version
+
+          Write-Host "LLVM: $env:LLVM_VERSION"
+          Write-Host "Rust: stable"
+          Write-Host "NASM: $env:NASM_VERSION"
+          Write-Host "pkgconf: $env:PKGCONF_VERSION"
 
           $global:LASTEXITCODE = 0
 
       # -------------------------------------------------------
-      # 4. Checkout upstream Ladybird
+      # 7. Checkout upstream Ladybird
       # Branch, tag and commit are resolved independently.
       # -------------------------------------------------------
 
@@ -413,7 +726,7 @@ jobs:
           Write-Host "Actual commit: $sha"
 
       # -------------------------------------------------------
-      # 5. Windows compatibility patches
+      # 8. Windows compatibility patches
       # -------------------------------------------------------
 
       - name: Patch Windows CrashReport
@@ -523,7 +836,7 @@ jobs:
           Write-Host "FontSkia and CPU target patches verified."
 
       # -------------------------------------------------------
-      # 6. Read vcpkg baseline from selected upstream version
+      # 9. Read vcpkg baseline from selected upstream version
       # -------------------------------------------------------
 
       - name: Read upstream vcpkg baseline
@@ -543,8 +856,23 @@ jobs:
 
           Write-Host "Selected vcpkg baseline: $baseline"
 
+          $qtOverrides = @(
+            $manifest.overrides |
+              Where-Object { $_.name -match '^qt(base|positioning|serialport|svg)$' }
+          )
+
+          Write-Host "Qt versions selected by upstream manifest:"
+
+          foreach ($item in $qtOverrides) {
+            Write-Host "$($item.name): $($item.version)"
+          }
+
+          if ($qtOverrides.Count -eq 0) {
+            Write-Host "No explicit Qt overrides found; using selected upstream baseline."
+          }
+
       # -------------------------------------------------------
-      # 7. Full vcpkg clone and exact baseline checkout
+      # 10. Full vcpkg clone and exact baseline checkout
       # No shallow clone and no partial clone.
       # -------------------------------------------------------
 
@@ -662,7 +990,7 @@ jobs:
           Write-Host "vcpkg bootstrap completed."
 
       # -------------------------------------------------------
-      # 8. dav1d MSVC overlay
+      # 11. dav1d MSVC overlay
       # -------------------------------------------------------
 
       - name: Create dav1d MSVC overlay
@@ -752,7 +1080,7 @@ jobs:
           "VCPKG_OVERLAY_TRIPLETS=$triplets" | Add-Content $env:GITHUB_ENV
 
       # -------------------------------------------------------
-      # 9. Read PDF.js configuration from selected upstream ref
+      # 12. Read PDF.js configuration from selected upstream ref
       # -------------------------------------------------------
 
       - name: Read PDF.js upstream configuration
@@ -816,7 +1144,7 @@ jobs:
           Write-Host "PDF.js SHA512: $sha512"
 
       # -------------------------------------------------------
-      # 10. Cache key
+      # 13. Cache key
       # -------------------------------------------------------
 
       - name: Generate vcpkg cache key
@@ -845,6 +1173,7 @@ jobs:
           $parts += "baseline=$env:VCPKG_BASELINE"
           $parts += "llvm=$env:LLVM_VERSION"
           $parts += "triplet=x64-windows-release"
+          $parts += "cmake-build-type=RelWithDebInfo"
 
           $bytes = [Text.Encoding]::UTF8.GetBytes(($parts -join "`n"))
           $sha = [Security.Cryptography.SHA256]::HashData($bytes)
@@ -856,7 +1185,7 @@ jobs:
           Write-Host "vcpkg cache fingerprint: $key"
 
       # -------------------------------------------------------
-      # 11. Restore vcpkg caches
+      # 14. Restore vcpkg caches
       # -------------------------------------------------------
 
       - name: Cache vcpkg binary packages
@@ -876,7 +1205,7 @@ jobs:
             windows-2025-vcpkg-downloads-
 
       # -------------------------------------------------------
-      # 12. Download PDF.js, retry and verify SHA512
+      # 15. Download PDF.js, retry and verify SHA512
       # -------------------------------------------------------
 
       - name: Prefetch PDF.js into vcpkg download cache
@@ -1018,7 +1347,7 @@ jobs:
           Write-Host "PDF.js verified and stored in vcpkg downloads cache."
 
       # -------------------------------------------------------
-      # 13. Configure CMake with retry
+      # 16. Configure CMake with retry
       # -------------------------------------------------------
 
       - name: Configure Ladybird
@@ -1043,9 +1372,10 @@ jobs:
             "-S", $sourceRoot,
             "-B", $buildRoot,
             "-G", "Ninja",
-            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
             "-DBUILD_TESTING=OFF",
             "-DLADYBIRD_BASELINE_CPU_TARGET=OFF",
+            "-DLADYBIRD_VCPKG_TYPE=release",
             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
             "-DCMAKE_C_COMPILER=$env:LLVM_CLANG_CL",
             "-DCMAKE_CXX_COMPILER=$env:LLVM_CLANG_CL",
@@ -1089,7 +1419,7 @@ jobs:
           Write-Host "CMake configuration completed."
 
       # -------------------------------------------------------
-      # 14. Dynamic target discovery from upstream CMake
+      # 17. Dynamic target discovery from upstream CMake
       # -------------------------------------------------------
 
       - name: Discover runtime targets from upstream CMake
@@ -1236,7 +1566,7 @@ jobs:
           $manifest | Format-Table -AutoSize
 
       # -------------------------------------------------------
-      # 15. Verify compiler flags
+      # 18. Verify compiler flags
       # -------------------------------------------------------
 
       - name: Verify x86-64-v3 compile commands
@@ -1292,7 +1622,7 @@ jobs:
           Write-Host "Verified $($entries.Count) compile commands."
 
       # -------------------------------------------------------
-      # 16. Build
+      # 19. Build
       # -------------------------------------------------------
 
       - name: Build Ladybird runtime targets
@@ -1325,7 +1655,7 @@ jobs:
             "--build"
             $build
             "--config"
-            "Release"
+            "RelWithDebInfo"
             "--parallel"
             "$env:BUILD_PARALLEL"
             "--target"
@@ -1342,7 +1672,7 @@ jobs:
           Write-Host "Build completed."
 
       # -------------------------------------------------------
-      # 17. Verify executable outputs
+      # 20. Verify executable outputs
       # -------------------------------------------------------
 
       - name: Verify build outputs
@@ -1398,7 +1728,7 @@ jobs:
           Write-Host "All runtime executables verified."
 
       # -------------------------------------------------------
-      # 18. Stage runtime package
+      # 21. Stage runtime package
       # -------------------------------------------------------
 
       - name: Stage runtime package
@@ -1571,7 +1901,7 @@ jobs:
           Write-Host "Runtime package staged."
 
       # -------------------------------------------------------
-      # 19. Verify package layout
+      # 22. Verify package layout
       # -------------------------------------------------------
 
       - name: Verify package layout
@@ -1631,7 +1961,7 @@ jobs:
           Write-Host "Package layout verified."
 
       # -------------------------------------------------------
-      # 20. Runtime smoke test
+      # 23. Runtime smoke test
       # -------------------------------------------------------
 
       - name: Runtime smoke test
@@ -1680,7 +2010,7 @@ jobs:
           }
 
       # -------------------------------------------------------
-      # 21. Inventory
+      # 24. Inventory
       # -------------------------------------------------------
 
       - name: Generate package inventory
@@ -1714,7 +2044,7 @@ jobs:
           Copy-Item (Join-Path $output "PACKAGE-INVENTORY.txt") $upload -Force
 
       # -------------------------------------------------------
-      # 22. ZIP and SHA256
+      # 25. ZIP and SHA256
       # -------------------------------------------------------
 
       - name: Create ZIP and SHA256
@@ -1773,7 +2103,7 @@ jobs:
           }
 
       # -------------------------------------------------------
-      # 23. Upload artifact
+      # 26. Upload artifact
       # -------------------------------------------------------
 
       - name: Upload Windows x64 package
@@ -1798,7 +2128,7 @@ jobs:
           retention-days: 14
 
       # -------------------------------------------------------
-      # 24. Optional GitHub pre-release
+      # 27. Optional GitHub pre-release
       # -------------------------------------------------------
 
       - name: Publish GitHub pre-release
