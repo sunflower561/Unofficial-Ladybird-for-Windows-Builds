@@ -19,6 +19,10 @@ jobs:
     timeout-minutes: 30
 
     steps:
+      # ------------------------------------------------------------
+      # 1. Download build artifact
+      # ------------------------------------------------------------
+
       - name: Download build artifact
         uses: actions/download-artifact@v4
         with:
@@ -27,6 +31,10 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           repository: ${{ github.repository }}
           path: ${{ runner.temp }}\ladybird-artifact
+
+      # ------------------------------------------------------------
+      # 2. Extract package
+      # ------------------------------------------------------------
 
       - name: Extract Ladybird package
         shell: pwsh
@@ -40,15 +48,20 @@ jobs:
             throw "Ladybird ZIP not found: $zip"
           }
 
+          if (Test-Path $root) {
+            Remove-Item $root -Recurse -Force
+          }
+
           Expand-Archive -LiteralPath $zip -DestinationPath $root -Force
 
           $bin = Join-Path $root "bin"
+          $exe = Join-Path $bin "ladybird.exe"
 
           if (!(Test-Path $bin -PathType Container)) {
             throw "bin directory not found."
           }
 
-          if (!(Test-Path (Join-Path $bin "ladybird.exe"))) {
+          if (!(Test-Path $exe -PathType Leaf)) {
             throw "ladybird.exe not found."
           }
 
@@ -57,6 +70,11 @@ jobs:
 
           Write-Host "Package: $root"
           Write-Host "Binary directory: $bin"
+          Write-Host "Executable: $exe"
+
+      # ------------------------------------------------------------
+      # 3. Locate dumpbin
+      # ------------------------------------------------------------
 
       - name: Locate Visual Studio dumpbin
         shell: pwsh
@@ -76,11 +94,13 @@ jobs:
             -property installationPath
 
           if ($LASTEXITCODE -ne 0 -or !$vsPath) {
-            throw "Visual Studio not found."
+            throw "Visual Studio installation not found."
           }
 
+          $dumpbinRoot = Join-Path $vsPath "VC\Tools\MSVC"
+
           $dumpbin = Get-ChildItem `
-            -Path (Join-Path $vsPath "VC\Tools\MSVC") `
+            -Path $dumpbinRoot `
             -Filter dumpbin.exe `
             -Recurse `
             -File |
@@ -98,6 +118,10 @@ jobs:
             Add-Content $env:GITHUB_ENV
 
           Write-Host "dumpbin: $dumpbin"
+
+      # ------------------------------------------------------------
+      # 4. Static PE import and recursive dependency audit
+      # ------------------------------------------------------------
 
       - name: Scan all PE files and recursive DLL dependencies
         id: dependency_audit
@@ -124,7 +148,7 @@ jobs:
             throw "No EXE or DLL files found."
           }
 
-          Write-Host "PE files: $($files.Count)"
+          Write-Host "PE files found: $($files.Count)"
 
           $byName = @{}
 
@@ -180,19 +204,10 @@ jobs:
           $rawPath = Join-Path $reportDir "DUMPBIN-IMPORTS-FULL.txt"
           $raw | Set-Content $rawPath -Encoding utf8
 
-          $summary = [System.Collections.Generic.List[string]]::new()
-
-          $summary.Add("LADYBIRD WINDOWS X64 RUNTIME AUDIT")
-          $summary.Add("====================================")
-          $summary.Add("PE files: $($files.Count)")
-          $summary.Add("Dumpbin: $dumpbin")
-          $summary.Add("")
-
-          $system32 = Join-Path $env:WINDIR "System32"
-          $syswow64 = Join-Path $env:WINDIR "SysWOW64"
-
           function Get-DllClassification {
-            param([string]$Name)
+            param(
+              [string]$Name
+            )
 
             if ($Name -match '^(api-ms-win-|ext-ms-win-)') {
               return "WINDOWS API SET"
@@ -205,6 +220,9 @@ jobs:
             if ($byName.ContainsKey($Name)) {
               return "BUNDLED"
             }
+
+            $system32 = Join-Path $env:WINDIR "System32"
+            $syswow64 = Join-Path $env:WINDIR "SysWOW64"
 
             if (
               (Test-Path (Join-Path $system32 $Name)) -or
@@ -232,11 +250,7 @@ jobs:
             [System.StringComparer]::OrdinalIgnoreCase
           )
 
-          # Analyze every EXE and DLL as a dependency root.
-          # This also checks Qt plugins which may be loaded dynamically.
-
           foreach ($rootFile in $files) {
-
             $rootName = $rootFile.Name.ToLowerInvariant()
 
             if (!$graph.ContainsKey($rootName)) {
@@ -255,7 +269,6 @@ jobs:
             )
 
             while ($queue.Count -gt 0) {
-
               $item = $queue.Dequeue()
 
               if (!$visited.Add($item.Name)) {
@@ -263,7 +276,6 @@ jobs:
               }
 
               foreach ($dep in @($graph[$item.Name])) {
-
                 $chain = @($item.Chain) + @($dep)
                 $chainText = $chain -join " -> "
 
@@ -274,7 +286,6 @@ jobs:
                 $classification = Get-DllClassification $dep
 
                 if ($classification -eq "BUNDLED") {
-
                   if ($graph.ContainsKey($dep)) {
                     $queue.Enqueue([PSCustomObject]@{
                       Name = $dep
@@ -297,6 +308,14 @@ jobs:
               }
             }
           }
+
+          $summary = [System.Collections.Generic.List[string]]::new()
+
+          $summary.Add("LADYBIRD WINDOWS X64 RUNTIME AUDIT")
+          $summary.Add("====================================")
+          $summary.Add("PE files: $($files.Count)")
+          $summary.Add("dumpbin: $dumpbin")
+          $summary.Add("")
 
           $summary.Add("WINDOWS USER32 / GDI32 DEPENDENCIES")
           $summary.Add("------------------------------------")
@@ -340,7 +359,6 @@ jobs:
           $summary.Add("")
           $summary.Add("FINAL STATIC AUDIT RESULT")
           $summary.Add("------------------------------------")
-
           $summary.Add("PE files: $($files.Count)")
           $summary.Add("Missing DLL names: $($issueSet.Count)")
           $summary.Add("VC++ external dependency chains: $($vcRuntimeHits.Count)")
@@ -357,7 +375,6 @@ jobs:
 
           $summary | Set-Content $summaryPath -Encoding utf8
 
-          Write-Host ""
           Get-Content $summaryPath
 
           if ($issueSet.Count -gt 0 -or $errors.Count -gt 0) {
@@ -371,6 +388,10 @@ jobs:
 
           "VC_RUNTIME_COUNT=$($vcRuntimeHits.Count)" |
             Add-Content $env:GITHUB_ENV
+
+      # ------------------------------------------------------------
+      # 5. VC++ runtime host availability
+      # ------------------------------------------------------------
 
       - name: Verify VC++ runtime availability
         shell: pwsh
@@ -386,7 +407,6 @@ jobs:
           )
 
           $system32 = Join-Path $env:WINDIR "System32"
-
           $reportDir = Join-Path $env:RUNNER_TEMP "ladybird-runtime-audit"
 
           $lines = [System.Collections.Generic.List[string]]::new()
@@ -395,7 +415,6 @@ jobs:
           $lines.Add("=========================")
 
           foreach ($name in $names) {
-
             $path = Join-Path $system32 $name
 
             if (Test-Path $path) {
@@ -406,11 +425,15 @@ jobs:
             }
           }
 
-          $lines | Set-Content `
-            (Join-Path $reportDir "VC-RUNTIME-REPORT.txt") `
-            -Encoding utf8
+          $path = Join-Path $reportDir "VC-RUNTIME-REPORT.txt"
 
-          Get-Content (Join-Path $reportDir "VC-RUNTIME-REPORT.txt")
+          $lines | Set-Content $path -Encoding utf8
+
+          Get-Content $path
+
+      # ------------------------------------------------------------
+      # 6. Launch Ladybird and inspect IPC process chain
+      # ------------------------------------------------------------
 
       - name: Launch Ladybird and diagnose IPC startup chain
         id: startup_test
@@ -418,10 +441,15 @@ jobs:
         timeout-minutes: 3
         run: |
           $ErrorActionPreference = "Stop"
+
           $bin = $env:LADYBIRD_AUDIT_BIN
           $exe = Join-Path $bin "ladybird.exe"
+
           $dir = Join-Path $env:RUNNER_TEMP "ladybird-runtime-audit"
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+
+          New-Item -ItemType Directory -Force -Path $dir |
+            Out-Null
+
           $stdout = Join-Path $dir "LADYBIRD-STARTUP-STDOUT.txt"
           $stderr = Join-Path $dir "LADYBIRD-STARTUP-STDERR.txt"
           $procCsv = Join-Path $dir "PROCESS-TREE.csv"
@@ -429,137 +457,416 @@ jobs:
           $ipcTxt = Join-Path $dir "IPC-ENDPOINTS.txt"
           $ipcLog = Join-Path $dir "IPC-RELATED-LOG-LINES.txt"
           $crashTxt = Join-Path $dir "WINDOWS-CRASH-EVENTS.txt"
-          $summary = Join-Path $dir "STARTUP-IPC-DIAGNOSTIC.txt"
-          if (!(Test-Path $exe -PathType Leaf)) { throw "ladybird.exe not found: $exe" }
+          $summaryPath = Join-Path $dir "STARTUP-IPC-DIAGNOSTIC.txt"
+
+          if (!(Test-Path $exe -PathType Leaf)) {
+            throw "ladybird.exe not found: $exe"
+          }
+
           Set-Content $stdout "" -Encoding utf8
           Set-Content $stderr "" -Encoding utf8
+
           $startedAt = Get-Date
           $tracked = @{}
+
           $starts = [System.Collections.Generic.List[object]]::new()
           $stops = [System.Collections.Generic.List[object]]::new()
-          $p = $null
-          $outHandler = $null
-          $errHandler = $null
           $lines = [System.Collections.Generic.List[string]]::new()
+
+          $p = $null
+          $rootPid = 0
+          $rootExited = $false
+          $rootCode = $null
+          $wmiAvailable = $false
+
           $lines.Add("LADYBIRD IPC STARTUP DIAGNOSTIC")
+          $lines.Add("================================")
           $lines.Add("Executable: $exe")
           $lines.Add("Working directory: $bin")
           $lines.Add("Arguments: none (normal GUI root launch)")
           $lines.Add("Start UTC: $($startedAt.ToUniversalTime().ToString('o'))")
+          $lines.Add("")
+
           try {
-            Register-WmiEvent -Query "SELECT * FROM Win32_ProcessStartTrace" -SourceIdentifier "LBStart" -ErrorAction Stop | Out-Null
-            Register-WmiEvent -Query "SELECT * FROM Win32_ProcessStopTrace" -SourceIdentifier "LBStop" -ErrorAction Stop | Out-Null
-            $psi = [System.Diagnostics.ProcessStartInfo]::new()
-            $psi.FileName = $exe
-            $psi.WorkingDirectory = $bin
-            $psi.UseShellExecute = $false
-            $psi.CreateNoWindow = $true
-            $psi.RedirectStandardOutput = $true
-            $psi.RedirectStandardError = $true
-            $p = [System.Diagnostics.Process]::new()
-            $p.StartInfo = $psi
-            $outHandler = [System.Diagnostics.DataReceivedEventHandler]{ param($s,$e) if ($null -ne $e.Data) { Add-Content $stdout $e.Data -Encoding utf8 } }
-            $errHandler = [System.Diagnostics.DataReceivedEventHandler]{ param($s,$e) if ($null -ne $e.Data) { Add-Content $stderr $e.Data -Encoding utf8 } }
-            $p.add_OutputDataReceived($outHandler)
-            $p.add_ErrorDataReceived($errHandler)
-            if (!$p.Start()) { throw "Could not start ladybird.exe." }
+            # WMI lifecycle events are supplementary.
+            # Process snapshots below are the primary tree observation.
+
+            try {
+              Register-WmiEvent `
+                -Query "SELECT * FROM Win32_ProcessStartTrace" `
+                -SourceIdentifier "LBStart" `
+                -ErrorAction Stop |
+                Out-Null
+
+              Register-WmiEvent `
+                -Query "SELECT * FROM Win32_ProcessStopTrace" `
+                -SourceIdentifier "LBStop" `
+                -ErrorAction Stop |
+                Out-Null
+
+              $wmiAvailable = $true
+            }
+            catch {
+              $lines.Add("WMI lifecycle event registration failed:")
+              $lines.Add($_.Exception.Message)
+            }
+
+            # IMPORTANT:
+            # Do not use DataReceivedEventHandler with PowerShell ScriptBlocks.
+            # That callback can execute on a thread without a PowerShell Runspace.
+            # Start-Process redirects streams directly to files instead.
+
+            $p = Start-Process `
+              -FilePath $exe `
+              -WorkingDirectory $bin `
+              -PassThru `
+              -RedirectStandardOutput $stdout `
+              -RedirectStandardError $stderr
+
+            if (!$p) {
+              throw "Start-Process did not return a process object."
+            }
+
             $rootPid = $p.Id
-            $tracked[[string]$rootPid] = [pscustomobject]@{ ProcessId=$rootPid; ParentProcessId=0; Name="ladybird.exe"; CommandLine=$exe; Source="ROOT" }
-            $p.BeginOutputReadLine()
-            $p.BeginErrorReadLine()
+
+            $tracked[[string]$rootPid] = [PSCustomObject]@{
+              ProcessId = $rootPid
+              ParentProcessId = 0
+              Name = "ladybird.exe"
+              CommandLine = $exe
+              Source = "ROOT"
+            }
+
             $lines.Add("Root PID: $rootPid")
-            $lines.Add("Monitoring: 30 seconds, process snapshot every 500 ms")
+            $lines.Add("Monitoring window: 30 seconds")
+            $lines.Add("Process snapshot interval: 500 ms")
+            $lines.Add("WMI lifecycle events available: $wmiAvailable")
+            $lines.Add("")
+
             $until = (Get-Date).AddSeconds(30)
-            $rootExited = $false
-            $rootCode = $null
+
             while ((Get-Date) -lt $until) {
-              foreach ($ev in @(Get-Event -SourceIdentifier "LBStart" -ErrorAction SilentlyContinue)) {
-                $w = $ev.SourceEventArgs.NewEvent
-                if ($w) { $starts.Add([pscustomobject]@{ TimeUtc=(Get-Date).ToUniversalTime().ToString("o"); ProcessId=[int]$w.ProcessID; ParentProcessId=[int]$w.ParentProcessID; Name=[string]$w.ProcessName }) }
-                Remove-Event -EventIdentifier $ev.EventIdentifier -ErrorAction SilentlyContinue
+
+              # Collect WMI process start events.
+
+              if ($wmiAvailable) {
+                foreach ($ev in @(Get-Event -SourceIdentifier "LBStart" -ErrorAction SilentlyContinue)) {
+                  $w = $ev.SourceEventArgs.NewEvent
+
+                  if ($w) {
+                    $starts.Add([PSCustomObject]@{
+                      TimeUtc = (Get-Date).ToUniversalTime().ToString("o")
+                      ProcessId = [int]$w.ProcessID
+                      ParentProcessId = [int]$w.ParentProcessID
+                      Name = [string]$w.ProcessName
+                    })
+                  }
+
+                  Remove-Event -EventIdentifier $ev.EventIdentifier -ErrorAction SilentlyContinue
+                }
+
+                foreach ($ev in @(Get-Event -SourceIdentifier "LBStop" -ErrorAction SilentlyContinue)) {
+                  $w = $ev.SourceEventArgs.NewEvent
+
+                  if ($w) {
+                    $stops.Add([PSCustomObject]@{
+                      TimeUtc = (Get-Date).ToUniversalTime().ToString("o")
+                      ProcessId = [int]$w.ProcessID
+                      ParentProcessId = [int]$w.ParentProcessID
+                      Name = [string]$w.ProcessName
+                      ExitStatus = [string]$w.ExitStatus
+                    })
+                  }
+
+                  Remove-Event -EventIdentifier $ev.EventIdentifier -ErrorAction SilentlyContinue
+                }
               }
-              foreach ($ev in @(Get-Event -SourceIdentifier "LBStop" -ErrorAction SilentlyContinue)) {
-                $w = $ev.SourceEventArgs.NewEvent
-                if ($w) { $stops.Add([pscustomobject]@{ TimeUtc=(Get-Date).ToUniversalTime().ToString("o"); ProcessId=[int]$w.ProcessID; ParentProcessId=[int]$w.ParentProcessID; Name=[string]$w.ProcessName; ExitStatus=[string]$w.ExitStatus }) }
-                Remove-Event -EventIdentifier $ev.EventIdentifier -ErrorAction SilentlyContinue
-              }
+
+              # Take a process snapshot and recursively discover descendants.
+
               $current = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+
               $changed = $true
+
               while ($changed) {
                 $changed = $false
+
                 foreach ($child in $current) {
-                  $ck = [string]$child.ProcessId
-                  $pk = [string]$child.ParentProcessId
-                  if (!$tracked.ContainsKey($ck) -and $tracked.ContainsKey($pk)) {
-                    $tracked[$ck] = [pscustomobject]@{ ProcessId=[int]$child.ProcessId; ParentProcessId=[int]$child.ParentProcessId; Name=[string]$child.Name; CommandLine=[string]$child.CommandLine; Source="SNAPSHOT" }
+                  $childKey = [string]$child.ProcessId
+                  $parentKey = [string]$child.ParentProcessId
+
+                  if (
+                    !$tracked.ContainsKey($childKey) -and
+                    $tracked.ContainsKey($parentKey)
+                  ) {
+                    $tracked[$childKey] = [PSCustomObject]@{
+                      ProcessId = [int]$child.ProcessId
+                      ParentProcessId = [int]$child.ParentProcessId
+                      Name = [string]$child.Name
+                      CommandLine = [string]$child.CommandLine
+                      Source = "SNAPSHOT"
+                    }
+
                     $changed = $true
                   }
                 }
               }
+
               $p.Refresh()
-              if ($p.HasExited) { $rootExited=$true; $rootCode=$p.ExitCode; break }
+
+              if ($p.HasExited) {
+                $rootExited = $true
+                $rootCode = $p.ExitCode
+                break
+              }
+
               Start-Sleep -Milliseconds 500
             }
+
             $p.Refresh()
-            if ($p.HasExited) { $rootExited=$true; $rootCode=$p.ExitCode }
+
+            if ($p.HasExited) {
+              $rootExited = $true
+              $rootCode = $p.ExitCode
+            }
+
             $lines.Add("Root exited during monitor: $rootExited")
-            if ($rootExited) { $lines.Add("Root exit code: $rootCode") } else { $lines.Add("Root remained alive for the monitoring window.") }
-            $hub = @($tracked.Values | Where-Object { $_.Name -match '(?i)^ladybird-hub\.exe$' })
-            $net = @($tracked.Values | Where-Object { $_.Name -match '(?i)^ladybird-net\.exe$' })
+
+            if ($rootExited) {
+              $lines.Add("Root exit code: $rootCode")
+            }
+            else {
+              $lines.Add("Root remained alive for the full monitoring window.")
+            }
+
+            $hub = @(
+              $tracked.Values |
+                Where-Object {
+                  $_.Name -match '(?i)^ladybird-hub\.exe$'
+                }
+            )
+
+            $net = @(
+              $tracked.Values |
+                Where-Object {
+                  $_.Name -match '(?i)^ladybird-net\.exe$'
+                }
+            )
+
             $lines.Add("Hub process observed: $($hub.Count -gt 0)")
             $lines.Add("RequestServer process observed: $($net.Count -gt 0)")
+            $lines.Add("Hub process count: $($hub.Count)")
+            $lines.Add("RequestServer process count: $($net.Count)")
+            $lines.Add("")
+
             $lines.Add("UI-to-Hub IPC handshake: NOT VERIFIED")
             $lines.Add("Hub-to-RequestServer IPC handshake: NOT VERIFIED")
             $lines.Add("Process existence does not prove IPC connection or handshake.")
-            $tracked.Values | Sort-Object ProcessId | Export-Csv $procCsv -NoTypeInformation -Encoding utf8
-            $life = @()
-            foreach ($e in $starts) { $life += [pscustomobject]@{ Event="START"; TimeUtc=$e.TimeUtc; ProcessId=$e.ProcessId; ParentProcessId=$e.ParentProcessId; Name=$e.Name; ExitStatus="" } }
-            foreach ($e in $stops) { $life += [pscustomobject]@{ Event="STOP"; TimeUtc=$e.TimeUtc; ProcessId=$e.ProcessId; ParentProcessId=$e.ParentProcessId; Name=$e.Name; ExitStatus=$e.ExitStatus } }
-            $life | Sort-Object TimeUtc | Export-Csv $lifeCsv -NoTypeInformation -Encoding utf8
-            $ep = @("Hub and RequestServer command lines","===================================")
-            foreach ($x in @($tracked.Values | Where-Object { $_.Name -match '(?i)ladybird-(hub|net)\.exe' })) {
-              $ep += "PID: $($x.ProcessId)"
-              $ep += "Parent PID: $($x.ParentProcessId)"
-              $ep += "Image: $($x.Name)"
-              $ep += "CommandLine: $($x.CommandLine)"
-              $ep += ""
+            $lines.Add("")
+
+            # Export process tree.
+
+            $tracked.Values |
+              Sort-Object ProcessId |
+              Export-Csv $procCsv -NoTypeInformation -Encoding utf8
+
+            # Export lifecycle events.
+
+            $life = [System.Collections.Generic.List[object]]::new()
+
+            foreach ($e in $starts) {
+              $life.Add([PSCustomObject]@{
+                Event = "START"
+                TimeUtc = $e.TimeUtc
+                ProcessId = $e.ProcessId
+                ParentProcessId = $e.ParentProcessId
+                Name = $e.Name
+                ExitStatus = ""
+              })
             }
-            $ep += "UI-to-Hub and Hub-to-RequestServer are separate IPC connections; endpoint names need not match."
-            $ep += "Command-line inspection is not proof of transport acceptance or IPC handshake."
+
+            foreach ($e in $stops) {
+              $life.Add([PSCustomObject]@{
+                Event = "STOP"
+                TimeUtc = $e.TimeUtc
+                ProcessId = $e.ProcessId
+                ParentProcessId = $e.ParentProcessId
+                Name = $e.Name
+                ExitStatus = $e.ExitStatus
+              })
+            }
+
+            $life |
+              Sort-Object TimeUtc |
+              Export-Csv $lifeCsv -NoTypeInformation -Encoding utf8
+
+            # Record Hub and RequestServer command lines.
+
+            $ep = [System.Collections.Generic.List[string]]::new()
+
+            $ep.Add("HUB AND REQUESTSERVER PROCESS DETAILS")
+            $ep.Add("======================================")
+
+            foreach ($x in @(
+              $tracked.Values |
+                Where-Object {
+                  $_.Name -match '(?i)ladybird-(hub|net)\.exe'
+                }
+            )) {
+              $ep.Add("PID: $($x.ProcessId)")
+              $ep.Add("Parent PID: $($x.ParentProcessId)")
+              $ep.Add("Image: $($x.Name)")
+              $ep.Add("Source: $($x.Source)")
+              $ep.Add("CommandLine: $($x.CommandLine)")
+              $ep.Add("")
+            }
+
+            $ep.Add("UI-to-Hub and Hub-to-RequestServer are separate IPC connections.")
+            $ep.Add("Their endpoint names do not need to be identical.")
+            $ep.Add("Command-line inspection is not proof of transport acceptance or handshake.")
+
             $ep | Set-Content $ipcTxt -Encoding utf8
+
+            # Filter IPC-related output from the root process streams.
+
             $pattern = '(?i)ipc|mach|endpoint|transport|take.?over|request.?server|hub|connection|socket|pipe'
-            $matched = @((Get-Content $stdout -ErrorAction SilentlyContinue) + (Get-Content $stderr -ErrorAction SilentlyContinue)) | Where-Object { $_ -match $pattern }
-            if (!$matched) { $matched = @("No IPC-related stdout/stderr lines captured.") }
+
+            $captured = @()
+
+            if (Test-Path $stdout) {
+              $captured += Get-Content $stdout -ErrorAction SilentlyContinue
+            }
+
+            if (Test-Path $stderr) {
+              $captured += Get-Content $stderr -ErrorAction SilentlyContinue
+            }
+
+            $matched = @(
+              $captured |
+                Where-Object {
+                  $_ -match $pattern
+                }
+            )
+
+            if ($matched.Count -eq 0) {
+              $matched = @(
+                "No IPC-related root stdout/stderr lines captured."
+                "Hub and RequestServer output may not be forwarded to the root process."
+              )
+            }
+
             $matched | Set-Content $ipcLog -Encoding utf8
-            $crash = @("Windows Application crash events","===============================")
+
+            # Collect Windows application crash events.
+
+            $crash = [System.Collections.Generic.List[string]]::new()
+
+            $crash.Add("WINDOWS APPLICATION CRASH EVENTS")
+            $crash.Add("=================================")
+
             try {
-              $events = Get-WinEvent -FilterHashtable @{ LogName="Application"; StartTime=$startedAt } -ErrorAction Stop | Where-Object { $_.ProviderName -match 'Application Error|Windows Error Reporting|SideBySide|\.NET Runtime' } | Select-Object -First 100
-              foreach ($e in $events) { $crash += "Time: $($e.TimeCreated.ToString('o'))"; $crash += "Provider: $($e.ProviderName); Event ID: $($e.Id)"; $crash += [string]$e.Message; $crash += "" }
-            } catch { $crash += "Could not query Application event log: $($_.Exception.Message)" }
+              $events = @(
+                Get-WinEvent -FilterHashtable @{
+                  LogName = "Application"
+                  StartTime = $startedAt
+                } -ErrorAction Stop |
+                  Where-Object {
+                    $_.ProviderName -match 'Application Error|Windows Error Reporting|SideBySide|\.NET Runtime'
+                  } |
+                  Select-Object -First 100
+              )
+
+              foreach ($e in $events) {
+                $crash.Add("Time: $($e.TimeCreated.ToString('o'))")
+                $crash.Add("Provider: $($e.ProviderName)")
+                $crash.Add("Event ID: $($e.Id)")
+                $crash.Add([string]$e.Message)
+                $crash.Add("")
+              }
+
+              if ($events.Count -eq 0) {
+                $crash.Add("No matching Application crash events found.")
+              }
+            }
+            catch {
+              $crash.Add("Could not query Application event log:")
+              $crash.Add($_.Exception.Message)
+            }
+
             $crash | Set-Content $crashTxt -Encoding utf8
-            $lines.Add("Interpretation: RequestServer may require arguments and IPC transport supplied by the normal application launch chain.")
+
+            $lines.Add("Interpretation:")
+            $lines.Add("RequestServer may require startup arguments and IPC transport supplied by the normal application launch chain.")
             $lines.Add("A standalone ladybird-net.exe launch is not a valid IPC test.")
+            $lines.Add("Root stdout/stderr does not necessarily contain child-process output.")
             $lines.Add("A definitive IPC PASS requires application-side instrumentation at IPC accept/takeover/handshake.")
+            $lines.Add("")
             $lines.Add("Diagnostic completed UTC: $((Get-Date).ToUniversalTime().ToString('o'))")
-            $lines | Set-Content $summary -Encoding utf8
-            Get-Content $summary
+
+            $lines | Set-Content $summaryPath -Encoding utf8
+
+            Get-Content $summaryPath
           }
           catch {
-            $lines.Add("DIAGNOSTIC ERROR: $($_.Exception.Message)")
-            $lines | Set-Content $summary -Encoding utf8
+            $lines.Add("")
+            $lines.Add("DIAGNOSTIC ERROR:")
+            $lines.Add($_.Exception.Message)
+
+            $lines | Set-Content $summaryPath -Encoding utf8
+
             throw
           }
           finally {
+            # Clean up the application process tree if it is still running.
+            # This also prevents a GUI process from surviving the audit job.
+
             if ($p) {
-              try { $p.CancelOutputRead(); $p.CancelErrorRead() } catch {}
-              try { $p.Refresh(); if (!$p.HasExited) { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null; $p.WaitForExit(5000) | Out-Null } } catch {}
-              try { $p.remove_OutputDataReceived($outHandler); $p.remove_ErrorDataReceived($errHandler); $p.Dispose() } catch {}
+              try {
+                $p.Refresh()
+
+                if (!$p.HasExited) {
+                  Write-Host "Stopping remaining Ladybird process tree..."
+
+                  & taskkill.exe /PID $p.Id /T /F 2>&1 |
+                    Out-String |
+                    Write-Host
+
+                  $p.WaitForExit(5000) |
+                    Out-Null
+                }
+              }
+              catch {
+                Write-Warning "Process cleanup warning: $($_.Exception.Message)"
+              }
+
+              try {
+                $p.Dispose()
+              }
+              catch {}
             }
-            Unregister-Event -SourceIdentifier "LBStart" -ErrorAction SilentlyContinue
-            Unregister-Event -SourceIdentifier "LBStop" -ErrorAction SilentlyContinue
-            Get-Event -SourceIdentifier "LBStart" -ErrorAction SilentlyContinue | Remove-Event -ErrorAction SilentlyContinue
-            Get-Event -SourceIdentifier "LBStop" -ErrorAction SilentlyContinue | Remove-Event -ErrorAction SilentlyContinue
+
+            Unregister-Event `
+              -SourceIdentifier "LBStart" `
+              -ErrorAction SilentlyContinue
+
+            Unregister-Event `
+              -SourceIdentifier "LBStop" `
+              -ErrorAction SilentlyContinue
+
+            Get-Event `
+              -SourceIdentifier "LBStart" `
+              -ErrorAction SilentlyContinue |
+              Remove-Event -ErrorAction SilentlyContinue
+
+            Get-Event `
+              -SourceIdentifier "LBStop" `
+              -ErrorAction SilentlyContinue |
+              Remove-Event -ErrorAction SilentlyContinue
           }
+
+      # ------------------------------------------------------------
+      # 7. Final validation
+      # ------------------------------------------------------------
 
       - name: Final audit validation
         if: always()
@@ -567,19 +874,31 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
 
-          if ("${{ steps.dependency_audit.outcome }}" -ne "success") {
+          $dependencyOutcome = "${{ steps.dependency_audit.outcome }}"
+          $startupOutcome = "${{ steps.startup_test.outcome }}"
+
+          Write-Host "Static dependency audit step: $dependencyOutcome"
+          Write-Host "Startup diagnostic step: $startupOutcome"
+
+          if ($dependencyOutcome -ne "success") {
             throw "Static dependency audit step failed."
           }
 
-          if ("${{ steps.startup_test.outcome }}" -ne "success") {
-            throw "Ladybird startup test failed."
+          if ($startupOutcome -ne "success") {
+            throw "Ladybird startup diagnostic step failed."
           }
 
           if ($env:STATIC_AUDIT_FAILED -eq "true") {
             throw "Unresolved DLL dependencies detected."
           }
 
-          Write-Host "Runtime audit completed successfully."
+          Write-Host "Static dependency audit passed."
+          Write-Host "Startup diagnostic completed."
+          Write-Host "IPC handshake remains unverified without application-side instrumentation."
+
+      # ------------------------------------------------------------
+      # 8. Upload reports even when previous steps fail
+      # ------------------------------------------------------------
 
       - name: Upload complete runtime audit reports
         if: always()
