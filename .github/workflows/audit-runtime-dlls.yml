@@ -17,7 +17,7 @@ jobs:
     name: Audit packaged PE imports
     if: github.event.workflow_run.conclusion == 'success'
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Download package artifact
@@ -44,11 +44,59 @@ jobs:
           Expand-Archive -LiteralPath $zip -DestinationPath $root -Force
 
           $bin = Join-Path $root "bin"
+
           if (!(Test-Path $bin -PathType Container)) {
             throw "Package bin directory not found."
           }
 
           "LADYBIRD_AUDIT_BIN=$bin" | Add-Content $env:GITHUB_ENV
+
+      - name: Locate Visual Studio dumpbin
+        id: locate_dumpbin
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $reportDir = Join-Path $env:RUNNER_TEMP "ladybird-dll-audit"
+          New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} `
+            "Microsoft Visual Studio\Installer\vswhere.exe"
+
+          if (!(Test-Path $vswhere)) {
+            throw "vswhere.exe not found: $vswhere"
+          }
+
+          $vsPath = & $vswhere `
+            -latest `
+            -products '*' `
+            -property installationPath
+
+          if ($LASTEXITCODE -ne 0 -or !$vsPath) {
+            throw "Visual Studio installation not found."
+          }
+
+          Write-Host "Visual Studio: $vsPath"
+
+          $dumpbin = Get-ChildItem `
+            -Path (Join-Path $vsPath "VC\Tools\MSVC") `
+            -Filter "dumpbin.exe" `
+            -Recurse `
+            -File `
+            -ErrorAction SilentlyContinue |
+            Where-Object {
+              $_.FullName -match '\\Hostx64\\x64\\dumpbin\.exe$'
+            } |
+            Sort-Object FullName -Descending |
+            Select-Object -First 1 -ExpandProperty FullName
+
+          if (!$dumpbin) {
+            throw "x64 dumpbin.exe not found in Visual Studio."
+          }
+
+          Write-Host "Using dumpbin: $dumpbin"
+
+          "DUMPBIN_PATH=$dumpbin" | Add-Content $env:GITHUB_ENV
 
       - name: Audit direct and transitive DLL imports
         shell: pwsh
@@ -56,23 +104,33 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $bin = $env:LADYBIRD_AUDIT_BIN
-          $dumpbin = (Get-Command dumpbin.exe -ErrorAction Stop).Source
+          $dumpbin = $env:DUMPBIN_PATH
           $reportDir = Join-Path $env:RUNNER_TEMP "ladybird-dll-audit"
 
           New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
 
+          if (!(Test-Path $dumpbin -PathType Leaf)) {
+            throw "dumpbin.exe does not exist: $dumpbin"
+          }
+
           $files = @(
             Get-ChildItem $bin -Recurse -File |
-              Where-Object { $_.Extension -in @(".exe", ".dll") }
+              Where-Object {
+                $_.Extension -in @(".exe", ".dll")
+              }
           )
 
           if ($files.Count -eq 0) {
             throw "No PE executables or DLLs found."
           }
 
+          Write-Host "PE files found: $($files.Count)"
+
           $byName = @{}
+
           foreach ($file in $files) {
             $key = $file.Name.ToLowerInvariant()
+
             if (!$byName.ContainsKey($key)) {
               $byName[$key] = $file.FullName
             }
@@ -126,9 +184,10 @@ jobs:
 
           $summary.Add("Ladybird Windows x64 PE import audit")
           $summary.Add("PE files inspected: $($files.Count)")
+          $summary.Add("Dumpbin: $dumpbin")
           $summary.Add("")
 
-          # Every packaged EXE is checked as a possible process root.
+          # Check every packaged EXE as a possible process root.
           $roots = @(
             $files |
               Where-Object { $_.Extension -eq ".exe" } |
@@ -143,6 +202,7 @@ jobs:
             $summary.Add("ROOT: $rootName")
 
             $queue = [System.Collections.Generic.Queue[object]]::new()
+
             $queue.Enqueue([PSCustomObject]@{
               Name = $rootName
               Chain = @($rootName)
@@ -184,7 +244,9 @@ jobs:
           foreach ($name in $graph.Keys | Sort-Object) {
             $hits = @(
               $graph[$name] |
-                Where-Object { $_ -in @("user32.dll", "gdi32.dll") }
+                Where-Object {
+                  $_ -in @("user32.dll", "gdi32.dll")
+                }
             )
 
             if ($hits.Count -gt 0) {
@@ -204,7 +266,13 @@ jobs:
           $summaryPath = Join-Path $reportDir "IMPORT-AUDIT-SUMMARY.txt"
           $summary | Set-Content $summaryPath -Encoding utf8
 
+          Write-Host ""
+          Write-Host "========== AUDIT SUMMARY =========="
           Get-Content $summaryPath
+
+          if ($errors.Count -gt 0) {
+            Write-Warning "Some PE files could not be inspected. See the full report."
+          }
 
       - name: Upload DLL import audit report
         if: always()
