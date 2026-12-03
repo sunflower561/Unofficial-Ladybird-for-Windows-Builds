@@ -1,5 +1,5 @@
 
-name: Audit Ladybird Windows runtime DLL imports
+name: Audit Ladybird Windows Runtime
 
 on:
   workflow_run:
@@ -14,13 +14,13 @@ permissions:
 
 jobs:
   audit:
-    name: Audit packaged PE imports
+    name: Runtime DLL and Startup Audit
     if: github.event.workflow_run.conclusion == 'success'
     runs-on: windows-2025
     timeout-minutes: 30
 
     steps:
-      - name: Download package artifact
+      - name: Download build artifact
         uses: actions/download-artifact@v4
         with:
           name: Ladybird-Windows-x64-x86-64-v3
@@ -29,7 +29,7 @@ jobs:
           repository: ${{ github.repository }}
           path: ${{ runner.temp }}\ladybird-artifact
 
-      - name: Extract package
+      - name: Extract Ladybird package
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -38,7 +38,7 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP "Ladybird-Windows-x64"
 
           if (!(Test-Path $zip -PathType Leaf)) {
-            throw "Build artifact ZIP not found: $zip"
+            throw "Ladybird ZIP not found: $zip"
           }
 
           Expand-Archive -LiteralPath $zip -DestinationPath $root -Force
@@ -46,25 +46,29 @@ jobs:
           $bin = Join-Path $root "bin"
 
           if (!(Test-Path $bin -PathType Container)) {
-            throw "Package bin directory not found."
+            throw "bin directory not found."
           }
 
-          "LADYBIRD_AUDIT_BIN=$bin" | Add-Content $env:GITHUB_ENV
+          if (!(Test-Path (Join-Path $bin "ladybird.exe"))) {
+            throw "ladybird.exe not found."
+          }
+
+          "LADYBIRD_AUDIT_BIN=$bin" |
+            Add-Content $env:GITHUB_ENV
+
+          Write-Host "Package: $root"
+          Write-Host "Binary directory: $bin"
 
       - name: Locate Visual Studio dumpbin
-        id: locate_dumpbin
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-
-          $reportDir = Join-Path $env:RUNNER_TEMP "ladybird-dll-audit"
-          New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
 
           $vswhere = Join-Path ${env:ProgramFiles(x86)} `
             "Microsoft Visual Studio\Installer\vswhere.exe"
 
           if (!(Test-Path $vswhere)) {
-            throw "vswhere.exe not found: $vswhere"
+            throw "vswhere.exe not found."
           }
 
           $vsPath = & $vswhere `
@@ -73,17 +77,14 @@ jobs:
             -property installationPath
 
           if ($LASTEXITCODE -ne 0 -or !$vsPath) {
-            throw "Visual Studio installation not found."
+            throw "Visual Studio not found."
           }
-
-          Write-Host "Visual Studio: $vsPath"
 
           $dumpbin = Get-ChildItem `
             -Path (Join-Path $vsPath "VC\Tools\MSVC") `
-            -Filter "dumpbin.exe" `
+            -Filter dumpbin.exe `
             -Recurse `
-            -File `
-            -ErrorAction SilentlyContinue |
+            -File |
             Where-Object {
               $_.FullName -match '\\Hostx64\\x64\\dumpbin\.exe$'
             } |
@@ -91,27 +92,27 @@ jobs:
             Select-Object -First 1 -ExpandProperty FullName
 
           if (!$dumpbin) {
-            throw "x64 dumpbin.exe not found in Visual Studio."
+            throw "x64 dumpbin.exe not found."
           }
 
-          Write-Host "Using dumpbin: $dumpbin"
+          "DUMPBIN_PATH=$dumpbin" |
+            Add-Content $env:GITHUB_ENV
 
-          "DUMPBIN_PATH=$dumpbin" | Add-Content $env:GITHUB_ENV
+          Write-Host "dumpbin: $dumpbin"
 
-      - name: Audit direct and transitive DLL imports
+      - name: Scan all PE files and recursive DLL dependencies
+        id: dependency_audit
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
           $bin = $env:LADYBIRD_AUDIT_BIN
           $dumpbin = $env:DUMPBIN_PATH
-          $reportDir = Join-Path $env:RUNNER_TEMP "ladybird-dll-audit"
 
-          New-Item -ItemType Directory -Force -Path $reportDir | Out-Null
+          $reportDir = Join-Path $env:RUNNER_TEMP "ladybird-runtime-audit"
 
-          if (!(Test-Path $dumpbin -PathType Leaf)) {
-            throw "dumpbin.exe does not exist: $dumpbin"
-          }
+          New-Item -ItemType Directory -Force -Path $reportDir |
+            Out-Null
 
           $files = @(
             Get-ChildItem $bin -Recurse -File |
@@ -121,10 +122,10 @@ jobs:
           )
 
           if ($files.Count -eq 0) {
-            throw "No PE executables or DLLs found."
+            throw "No EXE or DLL files found."
           }
 
-          Write-Host "PE files found: $($files.Count)"
+          Write-Host "PE files: $($files.Count)"
 
           $byName = @{}
 
@@ -137,22 +138,22 @@ jobs:
           }
 
           $graph = @{}
-          $rawReport = [System.Collections.Generic.List[string]]::new()
+          $raw = [System.Collections.Generic.List[string]]::new()
           $errors = [System.Collections.Generic.List[string]]::new()
 
           foreach ($file in $files) {
-            Write-Host "Inspecting $($file.Name)"
+            Write-Host "Scanning: $($file.FullName)"
 
             $output = & $dumpbin /nologo /imports $file.FullName 2>&1
             $exitCode = $LASTEXITCODE
 
-            $rawReport.Add("")
-            $rawReport.Add("============================================================")
-            $rawReport.Add("FILE: $($file.FullName)")
-            $rawReport.Add("============================================================")
+            $raw.Add("")
+            $raw.Add("================================================")
+            $raw.Add("FILE: $($file.FullName)")
+            $raw.Add("================================================")
 
             foreach ($line in $output) {
-              $rawReport.Add([string]$line)
+              $raw.Add([string]$line)
             }
 
             if ($exitCode -ne 0) {
@@ -178,28 +179,70 @@ jobs:
           }
 
           $rawPath = Join-Path $reportDir "DUMPBIN-IMPORTS-FULL.txt"
-          $rawReport | Set-Content $rawPath -Encoding utf8
+          $raw | Set-Content $rawPath -Encoding utf8
 
           $summary = [System.Collections.Generic.List[string]]::new()
 
-          $summary.Add("Ladybird Windows x64 PE import audit")
-          $summary.Add("PE files inspected: $($files.Count)")
+          $summary.Add("LADYBIRD WINDOWS X64 RUNTIME AUDIT")
+          $summary.Add("====================================")
+          $summary.Add("PE files: $($files.Count)")
           $summary.Add("Dumpbin: $dumpbin")
           $summary.Add("")
 
-          # Check every packaged EXE as a possible process root.
-          $roots = @(
-            $files |
-              Where-Object { $_.Extension -eq ".exe" } |
-              ForEach-Object { $_.Name.ToLowerInvariant() }
+          $system32 = Join-Path $env:WINDIR "System32"
+          $syswow64 = Join-Path $env:WINDIR "SysWOW64"
+
+          function Get-DllClassification {
+            param([string]$Name)
+
+            if ($Name -match '^(api-ms-win-|ext-ms-win-)') {
+              return "WINDOWS API SET"
+            }
+
+            if ($Name -match '^(msvcp140.*|vcruntime140.*|concrt140.*|vcomp140.*)\.dll$') {
+              return "VC++ RUNTIME - NOT BUNDLED"
+            }
+
+            if ($byName.ContainsKey($Name)) {
+              return "BUNDLED"
+            }
+
+            if (
+              (Test-Path (Join-Path $system32 $Name)) -or
+              (Test-Path (Join-Path $syswow64 $Name))
+            ) {
+              return "WINDOWS SYSTEM DLL"
+            }
+
+            return "MISSING"
+          }
+
+          $issueSet = [System.Collections.Generic.HashSet[string]]::new(
+            [System.StringComparer]::OrdinalIgnoreCase
           )
 
-          foreach ($rootName in $roots) {
+          $chainSet = [System.Collections.Generic.HashSet[string]]::new(
+            [System.StringComparer]::OrdinalIgnoreCase
+          )
+
+          $systemHits = [System.Collections.Generic.HashSet[string]]::new(
+            [System.StringComparer]::OrdinalIgnoreCase
+          )
+
+          $vcRuntimeHits = [System.Collections.Generic.HashSet[string]]::new(
+            [System.StringComparer]::OrdinalIgnoreCase
+          )
+
+          # Analyze every EXE and DLL as a dependency root.
+          # This also checks Qt plugins which may be loaded dynamically.
+
+          foreach ($rootFile in $files) {
+
+            $rootName = $rootFile.Name.ToLowerInvariant()
+
             if (!$graph.ContainsKey($rootName)) {
               continue
             }
-
-            $summary.Add("ROOT: $rootName")
 
             $queue = [System.Collections.Generic.Queue[object]]::new()
 
@@ -213,72 +256,291 @@ jobs:
             )
 
             while ($queue.Count -gt 0) {
+
               $item = $queue.Dequeue()
 
               if (!$visited.Add($item.Name)) {
                 continue
               }
 
-              foreach ($dep in @($graph[$item.Name.ToLowerInvariant()])) {
+              foreach ($dep in @($graph[$item.Name])) {
+
                 $chain = @($item.Chain) + @($dep)
+                $chainText = $chain -join " -> "
 
                 if ($dep -in @("user32.dll", "gdi32.dll")) {
-                  $summary.Add("  FOUND: " + ($chain -join " -> "))
+                  [void]$systemHits.Add($chainText)
+                }
+
+                $classification = Get-DllClassification $dep
+
+                if ($classification -eq "BUNDLED") {
+
+                  if ($graph.ContainsKey($dep)) {
+                    $queue.Enqueue([PSCustomObject]@{
+                      Name = $dep
+                      Chain = $chain
+                    })
+                  }
+
                   continue
                 }
 
-                if ($byName.ContainsKey($dep) -and $graph.ContainsKey($dep)) {
-                  $queue.Enqueue([PSCustomObject]@{
-                    Name = $dep
-                    Chain = $chain
-                  })
+                if ($classification -eq "VC++ RUNTIME - NOT BUNDLED") {
+                  [void]$vcRuntimeHits.Add($chainText)
+                  continue
+                }
+
+                if ($classification -eq "MISSING") {
+                  [void]$issueSet.Add($dep)
+                  [void]$chainSet.Add($chainText)
                 }
               }
             }
-
-            $summary.Add("")
           }
 
-          $summary.Add("DIRECT IMPORTS OF USER32/GDI32:")
+          $summary.Add("WINDOWS USER32 / GDI32 DEPENDENCIES")
+          $summary.Add("------------------------------------")
 
-          foreach ($name in $graph.Keys | Sort-Object) {
-            $hits = @(
-              $graph[$name] |
-                Where-Object {
-                  $_ -in @("user32.dll", "gdi32.dll")
-                }
-            )
-
-            if ($hits.Count -gt 0) {
-              $summary.Add("  $name -> $($hits -join ', ')")
-            }
+          foreach ($hit in $systemHits | Sort-Object) {
+            $summary.Add("FOUND: $hit")
           }
 
-          if ($errors.Count -gt 0) {
-            $summary.Add("")
-            $summary.Add("DUMPBIN ERRORS:")
+          $summary.Add("")
+          $summary.Add("VC++ RUNTIME NOT BUNDLED")
+          $summary.Add("------------------------------------")
 
-            foreach ($errorText in $errors) {
-              $summary.Add("  $errorText")
-            }
+          foreach ($hit in $vcRuntimeHits | Sort-Object) {
+            $summary.Add("HOST RUNTIME: $hit")
+          }
+
+          $summary.Add("")
+          $summary.Add("UNRESOLVED DLL DEPENDENCIES")
+          $summary.Add("------------------------------------")
+
+          foreach ($dll in $issueSet | Sort-Object) {
+            $summary.Add("MISSING: $dll")
+          }
+
+          $summary.Add("")
+          $summary.Add("MISSING DEPENDENCY CHAINS")
+          $summary.Add("------------------------------------")
+
+          foreach ($chain in $chainSet | Sort-Object) {
+            $summary.Add($chain)
+          }
+
+          $summary.Add("")
+          $summary.Add("DUMPBIN ERRORS")
+          $summary.Add("------------------------------------")
+
+          foreach ($errorText in $errors) {
+            $summary.Add($errorText)
+          }
+
+          $summary.Add("")
+          $summary.Add("FINAL STATIC AUDIT RESULT")
+          $summary.Add("------------------------------------")
+
+          $summary.Add("PE files: $($files.Count)")
+          $summary.Add("Missing DLL names: $($issueSet.Count)")
+          $summary.Add("VC++ external dependency chains: $($vcRuntimeHits.Count)")
+          $summary.Add("Dumpbin errors: $($errors.Count)")
+
+          if ($issueSet.Count -eq 0 -and $errors.Count -eq 0) {
+            $summary.Add("STATIC AUDIT: PASS")
+          }
+          else {
+            $summary.Add("STATIC AUDIT: FAIL")
           }
 
           $summaryPath = Join-Path $reportDir "IMPORT-AUDIT-SUMMARY.txt"
+
           $summary | Set-Content $summaryPath -Encoding utf8
 
           Write-Host ""
-          Write-Host "========== AUDIT SUMMARY =========="
           Get-Content $summaryPath
 
-          if ($errors.Count -gt 0) {
-            Write-Warning "Some PE files could not be inspected. See the full report."
+          if ($issueSet.Count -gt 0 -or $errors.Count -gt 0) {
+            "STATIC_AUDIT_FAILED=true" |
+              Add-Content $env:GITHUB_ENV
+          }
+          else {
+            "STATIC_AUDIT_FAILED=false" |
+              Add-Content $env:GITHUB_ENV
           }
 
-      - name: Upload DLL import audit report
+          "VC_RUNTIME_COUNT=$($vcRuntimeHits.Count)" |
+            Add-Content $env:GITHUB_ENV
+
+      - name: Verify VC++ runtime availability
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $names = @(
+            "MSVCP140.dll",
+            "MSVCP140_1.dll",
+            "MSVCP140_2.dll",
+            "VCRUNTIME140.dll",
+            "VCRUNTIME140_1.dll"
+          )
+
+          $system32 = Join-Path $env:WINDIR "System32"
+
+          $reportDir = Join-Path $env:RUNNER_TEMP "ladybird-runtime-audit"
+
+          $lines = [System.Collections.Generic.List[string]]::new()
+
+          $lines.Add("VC++ RUNTIME AVAILABILITY")
+          $lines.Add("=========================")
+
+          foreach ($name in $names) {
+
+            $path = Join-Path $system32 $name
+
+            if (Test-Path $path) {
+              $lines.Add("HOST AVAILABLE / NOT PACKAGED: $name")
+            }
+            else {
+              $lines.Add("HOST NOT FOUND: $name")
+            }
+          }
+
+          $lines | Set-Content `
+            (Join-Path $reportDir "VC-RUNTIME-REPORT.txt") `
+            -Encoding utf8
+
+          Get-Content (Join-Path $reportDir "VC-RUNTIME-REPORT.txt")
+
+      - name: Launch Ladybird and detect startup failures
+        id: startup_test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $bin = $env:LADYBIRD_AUDIT_BIN
+          $exe = Join-Path $bin "ladybird.exe"
+
+          $reportDir = Join-Path $env:RUNNER_TEMP "ladybird-runtime-audit"
+
+          $stdout = Join-Path $reportDir "LADYBIRD-STARTUP-STDOUT.txt"
+          $stderr = Join-Path $reportDir "LADYBIRD-STARTUP-STDERR.txt"
+          $startupReport = Join-Path $reportDir "STARTUP-TEST.txt"
+
+          $lines = [System.Collections.Generic.List[string]]::new()
+
+          $lines.Add("LADYBIRD STARTUP TEST")
+          $lines.Add("=====================")
+          $lines.Add("Executable: $exe")
+          $lines.Add("Working directory: $bin")
+
+          if (!(Test-Path $exe -PathType Leaf)) {
+            throw "Ladybird executable not found."
+          }
+
+          $process = New-Object System.Diagnostics.Process
+
+          $process.StartInfo.FileName = $exe
+          $process.StartInfo.WorkingDirectory = $bin
+          $process.StartInfo.UseShellExecute = $false
+          $process.StartInfo.CreateNoWindow = $true
+          $process.StartInfo.RedirectStandardOutput = $true
+          $process.StartInfo.RedirectStandardError = $true
+
+          $process.StartInfo.Arguments = ""
+
+          try {
+
+            $started = $process.Start()
+
+            if (!$started) {
+              throw "Failed to create Ladybird process."
+            }
+
+            $lines.Add("Process created successfully.")
+
+            Start-Sleep -Seconds 15
+
+            $process.Refresh()
+
+            if (!$process.HasExited) {
+
+              $lines.Add("RESULT: PASS")
+              $lines.Add("Ladybird remained running for 15 seconds.")
+
+              Write-Host "Ladybird startup test passed."
+
+              # Stop the test process and its child processes.
+              & taskkill.exe /PID $process.Id /T /F 2>&1 |
+                Out-Null
+
+              $process.WaitForExit(5000) | Out-Null
+            }
+            else {
+
+              $exitCode = [int64]$process.ExitCode
+
+              $hex = '{0:X8}' -f ($exitCode -band 0xFFFFFFFFL)
+
+              $lines.Add("Process exit code: $exitCode")
+              $lines.Add("Exit code HEX: 0x$hex")
+
+              if ($hex -eq "C0000142") {
+                $lines.Add("RESULT: FAIL - DLL INITIALIZATION FAILURE")
+                $lines | Set-Content $startupReport -Encoding utf8
+                throw "Detected STATUS_DLL_INIT_FAILED (0xC0000142)."
+              }
+
+              if ($exitCode -ne 0) {
+                $lines.Add("RESULT: FAIL")
+                $lines | Set-Content $startupReport -Encoding utf8
+                throw "Ladybird exited with a non-zero code."
+              }
+
+              $lines.Add("RESULT: WARNING")
+              $lines.Add("Process exited normally before 15 seconds.")
+              $lines.Add("Interactive browser functionality was not verified.")
+              Write-Warning "Early normal exit; GUI verification is inconclusive."
+            }
+          }
+          catch {
+            $lines.Add("STARTUP ERROR: $($_.Exception.Message)")
+            throw
+          }
+          finally {
+            $lines | Set-Content $startupReport -Encoding utf8
+
+            if ($process) {
+              $process.Dispose()
+            }
+          }
+
+      - name: Final audit validation
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ("${{ steps.dependency_audit.outcome }}" -ne "success") {
+            throw "Static dependency audit step failed."
+          }
+
+          if ("${{ steps.startup_test.outcome }}" -ne "success") {
+            throw "Ladybird startup test failed."
+          }
+
+          if ($env:STATIC_AUDIT_FAILED -eq "true") {
+            throw "Unresolved DLL dependencies detected."
+          }
+
+          Write-Host "Runtime audit completed successfully."
+
+      - name: Upload complete runtime audit reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Ladybird-Windows-DLL-Import-Audit
-          path: ${{ runner.temp }}\ladybird-dll-audit
+          name: Ladybird-Windows-Runtime-Audit
+          path: ${{ runner.temp }}\ladybird-runtime-audit
           if-no-files-found: warn
           retention-days: 30
