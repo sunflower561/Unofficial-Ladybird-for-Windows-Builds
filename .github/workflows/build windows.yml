@@ -1376,7 +1376,6 @@ jobs:
           }
 
           $sdkRoot = $sdkRoot.TrimEnd('\','/')
-
           $sdkLibRoot = Join-Path $sdkRoot "Lib"
 
           if (!(Test-Path $sdkLibRoot -PathType Container)) {
@@ -1399,7 +1398,6 @@ jobs:
             }
           }
 
-          # Fallback: discover an installed SDK version.
           if (!$syncLib) {
             $sdkVersions = @(
               Get-ChildItem $sdkLibRoot -Directory |
@@ -1445,6 +1443,8 @@ jobs:
 
           # ---------------------------------------------------
           # CMake arguments
+          # Explicit STRING cache types prevent ambiguous
+          # cache entries and make verification deterministic.
           # ---------------------------------------------------
 
           $arguments = @(
@@ -1470,9 +1470,9 @@ jobs:
             "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL",
 
             # Rust std synchronization API imports.
-            "-DCMAKE_SHARED_LINKER_FLAGS=/DEFAULTLIB:Synchronization.lib",
-            "-DCMAKE_MODULE_LINKER_FLAGS=/DEFAULTLIB:Synchronization.lib",
-            "-DCMAKE_EXE_LINKER_FLAGS=/DEFAULTLIB:Synchronization.lib"
+            "-DCMAKE_SHARED_LINKER_FLAGS:STRING=/DEFAULTLIB:Synchronization.lib",
+            "-DCMAKE_MODULE_LINKER_FLAGS:STRING=/DEFAULTLIB:Synchronization.lib",
+            "-DCMAKE_EXE_LINKER_FLAGS:STRING=/DEFAULTLIB:Synchronization.lib"
           )
 
           $arguments += "-DVCPKG_OVERLAY_TRIPLETS=$env:VCPKG_OVERLAY_TRIPLETS"
@@ -1503,7 +1503,7 @@ jobs:
           }
 
           # ---------------------------------------------------
-          # Verify linker flags were written to CMakeCache
+          # Verify CMakeCache
           # ---------------------------------------------------
 
           $cacheFile = Join-Path $buildRoot "CMakeCache.txt"
@@ -1512,24 +1512,36 @@ jobs:
             throw "CMakeCache.txt was not generated."
           }
 
-          $cache = Get-Content $cacheFile -Raw
+          $cacheLines = Get-Content $cacheFile
 
           foreach ($variable in @(
             "CMAKE_SHARED_LINKER_FLAGS",
             "CMAKE_MODULE_LINKER_FLAGS",
             "CMAKE_EXE_LINKER_FLAGS"
           )) {
-            if ($cache -notmatch "(?m)^$variable:STRING=.*Synchronization\.lib") {
-              throw "Synchronization.lib missing from CMake cache variable: $variable"
+            $pattern = "^" + [regex]::Escape($variable) +
+              ":STRING=.*Synchronization\.lib"
+
+            $entry = $cacheLines |
+              Where-Object { $_ -match $pattern } |
+              Select-Object -First 1
+
+            if (!$entry) {
+              throw "Synchronization.lib missing from CMake cache: $variable"
             }
 
-            Write-Host "Verified linker setting: $variable"
+            Write-Host "Verified: $entry"
+          }
+
+          # Verify the actual SDK library still exists.
+          if (!(Test-Path $syncLib -PathType Leaf)) {
+            throw "Synchronization.lib disappeared: $syncLib"
           }
 
           "LADYBIRD_BUILD_DIR=$buildRoot" | Add-Content $env:GITHUB_ENV
 
           Write-Host "CMake configuration completed."
-          Write-Host "Synchronization.lib linker fix enabled."
+          Write-Host "All Synchronization.lib linker flags verified."
 
       # -------------------------------------------------------
       # 17. Dynamic target discovery from upstream CMake
