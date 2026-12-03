@@ -1348,6 +1348,7 @@ jobs:
 
       # -------------------------------------------------------
       # 16. Configure CMake with retry
+      # Add Windows Synchronization.lib for Rust std imports.
       # -------------------------------------------------------
 
       - name: Configure Ladybird
@@ -1364,9 +1365,87 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path $buildRoot | Out-Null
 
+          # ---------------------------------------------------
+          # Locate Windows SDK Synchronization.lib
+          # ---------------------------------------------------
+
+          $sdkRoot = $env:WindowsSdkDir
+
+          if ([string]::IsNullOrWhiteSpace($sdkRoot)) {
+            throw "WindowsSdkDir environment variable is missing."
+          }
+
+          $sdkRoot = $sdkRoot.TrimEnd('\','/')
+
+          $sdkLibRoot = Join-Path $sdkRoot "Lib"
+
+          if (!(Test-Path $sdkLibRoot -PathType Container)) {
+            throw "Windows SDK Lib directory not found: $sdkLibRoot"
+          }
+
+          $sdkVersion = ""
+
+          if (![string]::IsNullOrWhiteSpace($env:WindowsSDKVersion)) {
+            $sdkVersion = $env:WindowsSDKVersion.Trim().TrimEnd('\','/')
+          }
+
+          $syncLib = $null
+
+          if ($sdkVersion) {
+            $candidate = Join-Path $sdkLibRoot "$sdkVersion\um\x64\Synchronization.lib"
+
+            if (Test-Path $candidate -PathType Leaf) {
+              $syncLib = $candidate
+            }
+          }
+
+          # Fallback: discover an installed SDK version.
+          if (!$syncLib) {
+            $sdkVersions = @(
+              Get-ChildItem $sdkLibRoot -Directory |
+                Where-Object {
+                  $_.Name -match '^\d+\.\d+\.\d+\.\d+$'
+                } |
+                Sort-Object {
+                  [version]$_.Name
+                } -Descending
+            )
+
+            foreach ($version in $sdkVersions) {
+              $candidate = Join-Path $version.FullName "um\x64\Synchronization.lib"
+
+              if (Test-Path $candidate -PathType Leaf) {
+                $syncLib = $candidate
+                $sdkVersion = $version.Name
+                break
+              }
+            }
+          }
+
+          if (!$syncLib) {
+            throw "Windows SDK Synchronization.lib was not found."
+          }
+
+          Write-Host "Windows SDK: $sdkVersion"
+          Write-Host "Synchronization.lib: $syncLib"
+
+          # ---------------------------------------------------
+          # CMake File API
+          # ---------------------------------------------------
+
           $apiQuery = Join-Path $buildRoot ".cmake\api\v1\query"
+
           New-Item -ItemType Directory -Force -Path $apiQuery | Out-Null
-          New-Item -ItemType File -Force -Path (Join-Path $apiQuery "codemodel-v2") | Out-Null
+
+          New-Item `
+            -ItemType File `
+            -Force `
+            -Path (Join-Path $apiQuery "codemodel-v2") |
+            Out-Null
+
+          # ---------------------------------------------------
+          # CMake arguments
+          # ---------------------------------------------------
 
           $arguments = @(
             "-S", $sourceRoot,
@@ -1388,11 +1467,20 @@ jobs:
             "-DVCPKG_HOST_TRIPLET=x64-windows",
             "-DVCPKG_MANIFEST_MODE=ON",
             "-DVCPKG_MANIFEST_INSTALL=ON",
-            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL"
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL",
+
+            # Rust std synchronization API imports.
+            "-DCMAKE_SHARED_LINKER_FLAGS=/DEFAULTLIB:Synchronization.lib",
+            "-DCMAKE_MODULE_LINKER_FLAGS=/DEFAULTLIB:Synchronization.lib",
+            "-DCMAKE_EXE_LINKER_FLAGS=/DEFAULTLIB:Synchronization.lib"
           )
 
           $arguments += "-DVCPKG_OVERLAY_TRIPLETS=$env:VCPKG_OVERLAY_TRIPLETS"
           $arguments += "-DVCPKG_OVERLAY_PORTS=$env:VCPKG_OVERLAY_PORTS"
+
+          # ---------------------------------------------------
+          # Configure with retry
+          # ---------------------------------------------------
 
           $configured = $false
 
@@ -1414,9 +1502,34 @@ jobs:
             throw "CMake configuration failed after 3 attempts."
           }
 
+          # ---------------------------------------------------
+          # Verify linker flags were written to CMakeCache
+          # ---------------------------------------------------
+
+          $cacheFile = Join-Path $buildRoot "CMakeCache.txt"
+
+          if (!(Test-Path $cacheFile -PathType Leaf)) {
+            throw "CMakeCache.txt was not generated."
+          }
+
+          $cache = Get-Content $cacheFile -Raw
+
+          foreach ($variable in @(
+            "CMAKE_SHARED_LINKER_FLAGS",
+            "CMAKE_MODULE_LINKER_FLAGS",
+            "CMAKE_EXE_LINKER_FLAGS"
+          )) {
+            if ($cache -notmatch "(?m)^$variable:STRING=.*Synchronization\.lib") {
+              throw "Synchronization.lib missing from CMake cache variable: $variable"
+            }
+
+            Write-Host "Verified linker setting: $variable"
+          }
+
           "LADYBIRD_BUILD_DIR=$buildRoot" | Add-Content $env:GITHUB_ENV
 
           Write-Host "CMake configuration completed."
+          Write-Host "Synchronization.lib linker fix enabled."
 
       # -------------------------------------------------------
       # 17. Dynamic target discovery from upstream CMake
