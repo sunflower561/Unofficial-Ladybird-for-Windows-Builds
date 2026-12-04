@@ -190,15 +190,12 @@ jobs:
       # Install Inno Setup for official CPack installer
       # -------------------------------------------------------
 
+
       - name: Install Inno Setup
+        shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-
-          choco install innosetup --yes --no-progress
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Inno Setup installation failed."
-          }
+          $PSNativeCommandUseErrorActionPreference = $false
 
           $candidates = @(
             "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
@@ -210,20 +207,36 @@ jobs:
             Select-Object -First 1
 
           if (!$iscc) {
-            throw "Inno Setup ISCC.exe was not found."
+            Write-Host "Inno Setup not found. Installing..."
+
+            choco install innosetup --yes --no-progress
+
+            $candidates = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            )
+
+            $iscc = $candidates |
+              Where-Object { Test-Path $_ -PathType Leaf } |
+              Select-Object -First 1
+          }
+
+          if (!$iscc) {
+            throw "Inno Setup ISCC.exe was not found after installation."
           }
 
           $isccDirectory = Split-Path $iscc -Parent
           $isccDirectory | Add-Content $env:GITHUB_PATH
 
-          & $iscc "/?"
+          $version = (Get-Item $iscc).VersionInfo.FileVersion
 
-          if ($LASTEXITCODE -ne 0) {
-            throw "Inno Setup compiler verification failed."
+          Write-Host "Inno Setup compiler: $iscc"
+          Write-Host "Inno Setup version: $version"
+
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw "Unable to determine Inno Setup version."
           }
 
-          Write-Host "Inno Setup: $iscc"
-      
       # -------------------------------------------------------
       # 3. Install latest stable official LLVM
       # KEEP THIS SECTION UNCHANGED
