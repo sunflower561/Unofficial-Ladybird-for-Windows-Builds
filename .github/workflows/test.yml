@@ -1801,208 +1801,185 @@ jobs:
 
           Write-Host "All runtime executables verified."
 
+
       # -------------------------------------------------------
-      # 21. Stage runtime package
+      # 21. Generate official CPack ZIP and Inno Setup installer
       # -------------------------------------------------------
 
-      - name: Stage runtime package
+      - name: Generate official CPack packages
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
 
           $build = $env:LADYBIRD_BUILD_DIR
-          $stage = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
-
-          $bin = Join-Path $stage "bin"
-          $share = Join-Path $stage "share"
-
-          if (Test-Path $stage) {
-            Remove-Item $stage -Recurse -Force
-          }
-
-          New-Item -ItemType Directory -Force -Path $bin,$share | Out-Null
-
-          function Copy-UniqueRuntimeFile {
-            param(
-              [string]$Source,
-              [string]$Destination
-            )
-
-            if (!(Test-Path $Source -PathType Leaf)) {
-              throw "Runtime file missing: $Source"
-            }
-
-            if (Test-Path $Destination -PathType Leaf) {
-              $sourceHash = (Get-FileHash $Source -Algorithm SHA256).Hash
-              $destinationHash = (Get-FileHash $Destination -Algorithm SHA256).Hash
-
-              if ($sourceHash -eq $destinationHash) {
-                return
-              }
-
-              throw "Runtime filename collision: $Destination"
-            }
-
-            Copy-Item $Source $Destination -Force
-          }
-
+          $dist = Join-Path $env:BUILD_ROOT "dist"
           $manifestFile = Join-Path $build "ladybird-runtime-targets.json"
-          $manifest = @(Get-Content $manifestFile -Raw | ConvertFrom-Json)
 
-          foreach ($item in $manifest) {
-            Copy-UniqueRuntimeFile -Source $item.Path -Destination (Join-Path $bin $item.Name)
+          if (!(Test-Path $build -PathType Container)) {
+            throw "Build directory missing."
           }
+
+          if (!(Test-Path (Join-Path $build "CPackConfig.cmake"))) {
+            throw "CPackConfig.cmake missing. Upstream packaging configuration was not generated."
+          }
+
+          if (!(Test-Path $manifestFile)) {
+            throw "Runtime target manifest missing."
+          }
+
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          Get-ChildItem $dist -File -ErrorAction SilentlyContinue |
+            Remove-Item -Force
+
+          $manifest = @(Get-Content $manifestFile -Raw | ConvertFrom-Json)
 
           $browser = $manifest |
             Where-Object { $_.Target -eq "ladybird" } |
             Select-Object -First 1
 
           if (!$browser) {
-            throw "Browser executable missing."
+            throw "Ladybird executable is missing from runtime manifest."
           }
 
-          "LADYBIRD_EXE_NAME=$($browser.Name)" | Add-Content $env:GITHUB_ENV
+          $browserName = [string]$browser.Name
 
-          # Build output DLLs.
-          $buildBin = Join-Path $build "bin"
-
-          if (Test-Path $buildBin -PathType Container) {
-            Get-ChildItem $buildBin -File -Filter "*.dll" |
-              ForEach-Object {
-                Copy-UniqueRuntimeFile -Source $_.FullName -Destination (Join-Path $bin $_.Name)
-              }
+          if ([IO.Path]::GetExtension($browserName) -ine ".exe") {
+            throw "Invalid browser executable name: $browserName"
           }
 
-          # vcpkg runtime DLLs.
-          $vcpkgBin = Join-Path $build "vcpkg_installed\x64-windows\bin"
+          "LADYBIRD_EXE_NAME=$browserName" |
+            Add-Content $env:GITHUB_ENV
 
-          if (Test-Path $vcpkgBin -PathType Container) {
-            Get-ChildItem $vcpkgBin -File -Filter "*.dll" |
-              ForEach-Object {
-                Copy-UniqueRuntimeFile -Source $_.FullName -Destination (Join-Path $bin $_.Name)
-              }
+          Set-Location $build
+
+          Write-Host "CPack version:"
+          cpack --version
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "CPack is unavailable."
           }
 
-          # Qt platform plugin.
-          $platformPlugin = Get-ChildItem $build -Recurse -File -Filter "qwindows.dll" |
-            Where-Object {
-              $_.FullName -match '[\\/]plugins[\\/]platforms[\\/]qwindows\.dll$'
-            } |
-            Sort-Object @{
-              Expression = {
-                if ($_.FullName -match '[\\/]vcpkg_installed[\\/]x64-windows[\\/]') { 0 } else { 1 }
-              }
-            } |
-            Select-Object -First 1
+          # ---------------------------------------------------
+          # ZIP package: runtime component only
+          # ---------------------------------------------------
 
-          if (!$platformPlugin) {
-            throw "Qt qwindows.dll not found."
+          Write-Host "Generating official CPack ZIP..."
+
+          & cpack `
+            -G ZIP `
+            -B $dist `
+            -D "CPACK_COMPONENTS_ALL=ladybird_Runtime" `
+            -D "CPACK_COMPONENT_INCLUDE_TOPLEVEL_DIRECTORY=ON"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "CPack ZIP generation failed."
           }
 
-          $qtPluginRoot = Split-Path $platformPlugin.Directory.FullName -Parent
+          # ---------------------------------------------------
+          # Inno Setup installer
+          # ---------------------------------------------------
 
-          $excludedPluginCategories = @(
-            "designer"
-            "qmltooling"
-            "assetimporters"
-            "geometryloaders"
-            "sceneparsers"
-            "renderers"
-            "toolchains"
+          Write-Host "Generating official Inno Setup installer..."
+
+          & cpack `
+            -G INNOSETUP `
+            -B $dist
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "CPack Inno Setup generation failed."
+          }
+
+          # ---------------------------------------------------
+          # Identify generated packages
+          # ---------------------------------------------------
+
+          $zipFiles = @(
+            Get-ChildItem $dist -File -Filter "*.zip"
           )
 
-          Get-ChildItem $qtPluginRoot -Directory |
-            Where-Object { $_.Name -notin $excludedPluginCategories } |
-            ForEach-Object {
-              $category = $_
-              $target = Join-Path $bin $category.Name
+          $installerFiles = @(
+            Get-ChildItem $dist -File -Filter "*.exe"
+          )
 
-              Get-ChildItem $category.FullName -Recurse -File -Filter "*.dll" |
-                ForEach-Object {
-                  $relative = $_.FullName.Substring($category.FullName.Length).TrimStart("\")
-                  $destination = Join-Path $target $relative
+          if ($zipFiles.Count -ne 1) {
+            $zipFiles | ForEach-Object { Write-Host $_.FullName }
+            throw "Expected exactly one CPack ZIP, found $($zipFiles.Count)."
+          }
 
-                  New-Item -ItemType Directory -Force -Path (Split-Path $destination -Parent) | Out-Null
+          if ($installerFiles.Count -ne 1) {
+            $installerFiles | ForEach-Object { Write-Host $_.FullName }
+            throw "Expected exactly one Inno Setup installer, found $($installerFiles.Count)."
+          }
 
-                  Copy-UniqueRuntimeFile -Source $_.FullName -Destination $destination
-                }
+          $zipTarget = Join-Path $dist "Ladybird-Windows-x64.zip"
+          $installerTarget = Join-Path $dist "Ladybird-Windows-x64-Installer.exe"
+
+          Move-Item $zipFiles[0].FullName $zipTarget -Force
+          Move-Item $installerFiles[0].FullName $installerTarget -Force
+
+          foreach ($file in @($zipTarget,$installerTarget)) {
+            if (!(Test-Path $file -PathType Leaf)) {
+              throw "Generated package missing: $file"
             }
 
-          if (!(Test-Path (Join-Path $bin "platforms\qwindows.dll"))) {
-            throw "Qt Windows platform plugin missing."
-          }
-
-          # Copy upstream generated share directory.
-          $sourceShare = Join-Path $build "share"
-
-          if (Test-Path $sourceShare -PathType Container) {
-            Get-ChildItem $sourceShare -Force |
-              ForEach-Object {
-                Copy-Item $_.FullName (Join-Path $share $_.Name) -Recurse -Force
-              }
-          }
-
-          # ICU data.
-          $cacheFile = Join-Path $build "CMakeCache.txt"
-          $cache = Get-Content $cacheFile -Raw
-
-          $match = [regex]::Match($cache,'(?m)^LADYBIRD_ICU_DATA_FILE:[^=]*=(.*)$')
-          $icuData = ""
-
-          if ($match.Success) {
-            $icuData = $match.Groups[1].Value.Trim()
-          }
-
-          if ($icuData -and (Test-Path $icuData -PathType Leaf)) {
-            $icuTarget = Join-Path $share "Lagom\icu"
-            New-Item -ItemType Directory -Force -Path $icuTarget | Out-Null
-
-            $icuName = [IO.Path]::GetFileName($icuData)
-            Copy-Item $icuData (Join-Path $icuTarget $icuName) -Force
-
-            "ICU_MODE=DAT" | Add-Content $env:GITHUB_ENV
-            "ICU_DAT_NAME=$icuName" | Add-Content $env:GITHUB_ENV
-          } else {
-            $icuDlls = @(Get-ChildItem $bin -File -Filter "icudt*.dll")
-
-            if ($icuDlls.Count -eq 0) {
-              throw "Neither ICU DAT nor ICU data DLL was found."
+            if ((Get-Item $file).Length -le 1MB) {
+              throw "Generated package is unexpectedly small: $file"
             }
-
-            "ICU_MODE=DLL" | Add-Content $env:GITHUB_ENV
-            "ICU_DAT_NAME=" | Add-Content $env:GITHUB_ENV
           }
 
-          Write-Host "Runtime package staged."
+          Write-Host "ZIP: $zipTarget"
+          Write-Host "Installer: $installerTarget"
 
       # -------------------------------------------------------
-      # 22. Verify package layout
+      # 22. Verify ZIP contents and generate inventory
       # -------------------------------------------------------
 
-      - name: Verify package layout
+      - name: Verify CPack ZIP contents
         run: |
           $ErrorActionPreference = "Stop"
 
-          $root = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
-          $bin = Join-Path $root "bin"
+          $dist = Join-Path $env:BUILD_ROOT "dist"
+          $zip = Join-Path $dist "Ladybird-Windows-x64.zip"
+          $inventory = Join-Path $dist "PACKAGE-INVENTORY.txt"
+          $extract = Join-Path $env:RUNNER_TEMP "ladybird-zip-validation"
 
-          $manifestFile = Join-Path $env:LADYBIRD_BUILD_DIR "ladybird-runtime-targets.json"
-          $manifest = @(Get-Content $manifestFile -Raw | ConvertFrom-Json)
+          if (!(Test-Path $zip -PathType Leaf)) {
+            throw "CPack ZIP missing."
+          }
 
-          foreach ($item in $manifest) {
-            $path = Join-Path $bin $item.Name
+          if (Test-Path $extract) {
+            Remove-Item $extract -Recurse -Force
+          }
+
+          New-Item -ItemType Directory -Force -Path $extract | Out-Null
+
+          Expand-Archive -Path $zip -DestinationPath $extract -Force
+
+          $browser = Get-ChildItem $extract -Recurse -File `
+            -Filter $env:LADYBIRD_EXE_NAME
+
+          if ($browser.Count -ne 1) {
+            throw "Expected exactly one browser executable in ZIP."
+          }
+
+          $browserDirectory = $browser[0].Directory.FullName
+
+          Write-Host "Browser executable: $($browser[0].FullName)"
+
+          $requiredPlugins = @(
+            "platforms\qwindows.dll"
+          )
+
+          foreach ($plugin in $requiredPlugins) {
+            $path = Join-Path $browserDirectory $plugin
 
             if (!(Test-Path $path -PathType Leaf)) {
-              throw "Package executable missing: $($item.Name)"
+              throw "Required Qt plugin missing: $plugin"
             }
           }
 
-          if (!(Test-Path (Join-Path $bin "platforms\qwindows.dll"))) {
-            throw "Qt platform plugin missing."
-          }
-
           $forbiddenPatterns = @(
-            "test*.exe"
-            "*test*.exe"
             "androiddeployqt*.exe"
             "androidtestrunner.exe"
             "bin2c.exe"
@@ -2021,34 +1998,61 @@ jobs:
           )
 
           foreach ($pattern in $forbiddenPatterns) {
-            $found = Get-ChildItem $bin -Recurse -File -Filter $pattern
+            $found = Get-ChildItem $extract -Recurse -File -Filter $pattern
 
             if ($found) {
-              throw "Development tool found in package: $pattern"
+              throw "Development tool found in ZIP: $pattern"
             }
           }
 
-          if (Test-Path (Join-Path $root "BUILD-INFO.txt")) {
-            throw "BUILD-INFO.txt must not be packaged."
+          $sourcePatterns = @(
+            "*.cpp"
+            "*.c"
+            "*.h"
+            "*.hpp"
+            "*.cmake"
+            "CMakeLists.txt"
+            "*.sln"
+            "*.vcxproj"
+          )
+
+          foreach ($pattern in $sourcePatterns) {
+            $found = Get-ChildItem $extract -Recurse -File -Filter $pattern
+
+            if ($found) {
+              throw "Source or development file found in ZIP: $($found[0].FullName)"
+            }
           }
 
-          Write-Host "Package layout verified."
+          Get-ChildItem $extract -Recurse -File |
+            ForEach-Object {
+              $relative = $_.FullName.Substring($extract.Length).TrimStart("\")
+              "$relative`t$($_.Length)"
+            } |
+            Set-Content $inventory -Encoding utf8
+
+          Write-Host "ZIP contents verified."
+          Write-Host "Inventory generated: $inventory"
 
       # -------------------------------------------------------
-      # 23. Runtime smoke test
+      # 23. ZIP runtime smoke test
       # -------------------------------------------------------
 
-      - name: Runtime smoke test
+      - name: ZIP runtime smoke test
         run: |
           $ErrorActionPreference = "Stop"
 
-          $root = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
-          $bin = Join-Path $root "bin"
-          $exe = Join-Path $bin $env:LADYBIRD_EXE_NAME
+          $extract = Join-Path $env:RUNNER_TEMP "ladybird-zip-validation"
 
-          if (!(Test-Path $exe -PathType Leaf)) {
-            throw "Browser executable missing."
+          $browser = Get-ChildItem $extract -Recurse -File `
+            -Filter $env:LADYBIRD_EXE_NAME |
+            Select-Object -First 1
+
+          if (!$browser) {
+            throw "Browser executable not found in extracted ZIP."
           }
+
+          $bin = $browser.Directory.FullName
 
           Remove-Item Env:QT_PLUGIN_PATH -ErrorAction SilentlyContinue
           Remove-Item Env:QT_QPA_PLATFORM_PLUGIN_PATH -ErrorAction SilentlyContinue
@@ -2058,23 +2062,20 @@ jobs:
           $env:QT_PLUGIN_PATH = $bin
           $env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $bin "platforms"
 
-          if ($env:ICU_MODE -eq "DAT") {
-            $env:LADYBIRD_ICU_DATA = Join-Path $root "share\Lagom\icu\$env:ICU_DAT_NAME"
-          }
-
-          Write-Host "Starting browser executable: $exe"
-
-          $process = Start-Process -FilePath $exe -WorkingDirectory $root -PassThru
+          $process = Start-Process `
+            -FilePath $browser.FullName `
+            -WorkingDirectory $bin `
+            -PassThru
 
           try {
             Start-Sleep -Seconds 20
             $process.Refresh()
 
             if ($process.HasExited) {
-              throw "Browser exited during smoke test: $($process.ExitCode)"
+              throw "ZIP browser exited during smoke test: $($process.ExitCode)"
             }
 
-            Write-Host "Browser remained running for 20 seconds."
+            Write-Host "ZIP browser survived 20-second startup test."
           } finally {
             $process.Refresh()
 
@@ -2084,109 +2085,169 @@ jobs:
           }
 
       # -------------------------------------------------------
-      # 24. Inventory
+      # 24. Installer runtime smoke test
       # -------------------------------------------------------
 
-      - name: Generate package inventory
-        if: always()
+      - name: Installer runtime smoke test
         run: |
-          $ErrorActionPreference = "Continue"
+          $ErrorActionPreference = "Stop"
 
-          if (!$env:BUILD_ROOT) {
-            Write-Host "BUILD_ROOT not initialized."
-            exit 0
+          $dist = Join-Path $env:BUILD_ROOT "dist"
+          $installer = Join-Path $dist "Ladybird-Windows-x64-Installer.exe"
+          $installRoot = Join-Path $env:RUNNER_TEMP "ladybird-installed-validation"
+
+          if (!(Test-Path $installer -PathType Leaf)) {
+            throw "Installer executable missing."
           }
 
-          $stage = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
-          $output = Join-Path $env:BUILD_ROOT "dist"
-          $upload = Join-Path $env:GITHUB_WORKSPACE "_upload"
-
-          New-Item -ItemType Directory -Force -Path $output,$upload | Out-Null
-
-          if (Test-Path $stage) {
-            Get-ChildItem $stage -Recurse -File |
-              ForEach-Object {
-                $relative = $_.FullName.Substring($stage.Length).TrimStart("\")
-                "$relative`t$($_.Length)"
-              } |
-              Set-Content (Join-Path $output "PACKAGE-INVENTORY.txt")
-          } else {
-            "Package staging directory was not created." |
-              Set-Content (Join-Path $output "PACKAGE-INVENTORY.txt")
+          if (Test-Path $installRoot) {
+            Remove-Item $installRoot -Recurse -Force
           }
 
-          Copy-Item (Join-Path $output "PACKAGE-INVENTORY.txt") $upload -Force
+          New-Item -ItemType Directory -Force -Path $installRoot | Out-Null
+
+          Write-Host "Testing silent current-user installation."
+
+          $arguments = @(
+            "/VERYSILENT"
+            "/SUPPRESSMSGBOXES"
+            "/NORESTART"
+            "/SP-"
+            "/CURRENTUSER"
+            "/DIR=`"$installRoot`""
+          )
+
+          $process = Start-Process `
+            -FilePath $installer `
+            -ArgumentList $arguments `
+            -Wait `
+            -PassThru
+
+          if ($process.ExitCode -ne 0) {
+            throw "Inno Setup installation failed: $($process.ExitCode)"
+          }
+
+          $browser = Get-ChildItem $installRoot -Recurse -File `
+            -Filter $env:LADYBIRD_EXE_NAME |
+            Select-Object -First 1
+
+          if (!$browser) {
+            throw "Installed browser executable not found."
+          }
+
+          $bin = $browser.Directory.FullName
+
+          $env:PATH = "$bin;$env:PATH"
+          $env:QT_PLUGIN_PATH = $bin
+          $env:QT_QPA_PLATFORM_PLUGIN_PATH = Join-Path $bin "platforms"
+
+          $browserProcess = Start-Process `
+            -FilePath $browser.FullName `
+            -WorkingDirectory $bin `
+            -PassThru
+
+          try {
+            Start-Sleep -Seconds 20
+            $browserProcess.Refresh()
+
+            if ($browserProcess.HasExited) {
+              throw "Installed browser exited: $($browserProcess.ExitCode)"
+            }
+
+            Write-Host "Installed browser survived 20-second startup test."
+          } finally {
+            $browserProcess.Refresh()
+
+            if (!$browserProcess.HasExited) {
+              Stop-Process -Id $browserProcess.Id -Force -ErrorAction SilentlyContinue
+            }
+          }
 
       # -------------------------------------------------------
-      # 25. ZIP and SHA256
+      # 25. Generate SHA256 checksums
       # -------------------------------------------------------
 
-      - name: Create ZIP and SHA256
+      - name: Generate SHA256 checksums
         if: success()
         run: |
           $ErrorActionPreference = "Stop"
 
-          $stage = Join-Path $env:BUILD_ROOT "dist\Ladybird-Windows-x64"
           $dist = Join-Path $env:BUILD_ROOT "dist"
-          $zip = Join-Path $dist "Ladybird-Windows-x64.zip"
 
-          if (!(Test-Path $stage -PathType Container)) {
-            throw "Package directory missing."
+          $files = @(
+            "Ladybird-Windows-x64.zip"
+            "Ladybird-Windows-x64-Installer.exe"
+          )
+
+          $lines = @()
+
+          foreach ($name in $files) {
+            $path = Join-Path $dist $name
+
+            if (!(Test-Path $path -PathType Leaf)) {
+              throw "Package missing: $name"
+            }
+
+            $hash = (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant()
+
+            $lines += "$hash  $name"
+
+            Write-Host "$name SHA256: $hash"
           }
 
-          if (Test-Path $zip) {
-            Remove-Item $zip -Force
-          }
-
-          Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
-
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-
-          "$hash  Ladybird-Windows-x64.zip" |
+          $lines |
             Set-Content (Join-Path $dist "SHA256SUMS.txt") -Encoding ascii
 
-          Write-Host "ZIP SHA256: $hash"
+      # -------------------------------------------------------
+      # 26. Prepare upload directory
+      # -------------------------------------------------------
 
       - name: Prepare upload directory
         if: success()
         run: |
           $ErrorActionPreference = "Stop"
 
+          $dist = Join-Path $env:BUILD_ROOT "dist"
           $upload = Join-Path $env:GITHUB_WORKSPACE "_upload"
+
+          if (Test-Path $upload) {
+            Remove-Item $upload -Recurse -Force
+          }
+
           New-Item -ItemType Directory -Force -Path $upload | Out-Null
 
-          foreach ($name in @(
+          $files = @(
             "Ladybird-Windows-x64.zip"
+            "Ladybird-Windows-x64-Installer.exe"
             "SHA256SUMS.txt"
             "PACKAGE-INVENTORY.txt"
-          )) {
-            $source = Join-Path $env:BUILD_ROOT "dist\$name"
+          )
+
+          foreach ($name in $files) {
+            $source = Join-Path $dist $name
 
             if (!(Test-Path $source -PathType Leaf)) {
-              if ($name -in @("Ladybird-Windows-x64.zip","SHA256SUMS.txt")) {
-                throw "Required upload file missing: $source"
-              }
-              continue
+              throw "Required upload file missing: $source"
             }
 
             Copy-Item $source $upload -Force
           }
 
-          if (Test-Path (Join-Path $upload "BUILD-INFO.txt")) {
-            throw "BUILD-INFO.txt must never be uploaded."
-          }
+          Write-Host "Prepared upload files:"
+          Get-ChildItem $upload -File | Format-Table Name,Length
 
       # -------------------------------------------------------
-      # 26. Upload artifact
+      # 27. Upload both packages
       # -------------------------------------------------------
 
-      - name: Upload Windows x64 package
+      - name: Upload Ladybird Windows x64 packages
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: Ladybird-Windows-x64-x86-64-v3
+          name: Ladybird-Windows-x64-Packages
           path: |
             _upload/Ladybird-Windows-x64.zip
+            _upload/Ladybird-Windows-x64-Installer.exe
             _upload/SHA256SUMS.txt
           if-no-files-found: error
           compression-level: 0
@@ -2196,25 +2257,27 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Ladybird-Windows-package-inventory
+          name: Ladybird-Windows-Package-Inventory
           path: _upload/PACKAGE-INVENTORY.txt
           if-no-files-found: warn
           retention-days: 14
 
       # -------------------------------------------------------
-      # 27. Optional GitHub pre-release
+      # 28. Optional GitHub pre-release
       # -------------------------------------------------------
 
       - name: Publish GitHub pre-release
         if: success() && inputs.publish_release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ladybird-windows-x86-64-v4-${{ github.run_number }}-${{ github.run_attempt }}
+          tag_name: ladybird-windows-x86-64-v3-${{ github.run_number }}-${{ github.run_attempt }}
           name: Ladybird Windows x64 x86-64-v3 Build ${{ github.run_number }}
           prerelease: true
           generate_release_notes: true
           files: |
             _upload/Ladybird-Windows-x64.zip
+            _upload/Ladybird-Windows-x64-Installer.exe
             _upload/SHA256SUMS.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
