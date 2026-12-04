@@ -186,7 +186,44 @@ jobs:
           "VCPKG_MAX_CONCURRENCY=$parallel" | Add-Content $env:GITHUB_ENV
 
           Write-Host "Build parallelism: $parallel"
+      # -------------------------------------------------------
+      # Install Inno Setup for official CPack installer
+      # -------------------------------------------------------
 
+      - name: Install Inno Setup
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          choco install innosetup --yes --no-progress
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup installation failed."
+          }
+
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          )
+
+          $iscc = $candidates |
+            Where-Object { Test-Path $_ -PathType Leaf } |
+            Select-Object -First 1
+
+          if (!$iscc) {
+            throw "Inno Setup ISCC.exe was not found."
+          }
+
+          $isccDirectory = Split-Path $iscc -Parent
+          $isccDirectory | Add-Content $env:GITHUB_PATH
+
+          & $iscc "/?"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compiler verification failed."
+          }
+
+          Write-Host "Inno Setup: $iscc"
+      
       # -------------------------------------------------------
       # 3. Install latest stable official LLVM
       # KEEP THIS SECTION UNCHANGED
