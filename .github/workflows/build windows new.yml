@@ -1,5 +1,6 @@
-
 name: Build Ladybird Windows x64
+
+run-name: Ladybird Windows x64 - ${{ github.event_name == 'schedule' && 'Scheduled upstream check' || inputs.ref }}
 
 on:
   workflow_dispatch:
@@ -9,19 +10,23 @@ on:
         required: true
         default: "master"
         type: string
+
       publish_release:
         description: "Publish GitHub pre-release"
         required: true
         default: false
         type: boolean
 
+  schedule:
+    - cron: "17 */6 * * *"
+
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: ladybird-windows-x64
   cancel-in-progress: false
-
 jobs:
   build:
     name: Windows x64 x86-64-v3
