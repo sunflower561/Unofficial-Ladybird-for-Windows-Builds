@@ -165,55 +165,69 @@ jobs:
       # 1. Checkout packaging repository
       # -------------------------------------------------------
 
-      - name: Checkout packaging repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Create short build directory
+            - name: Checkout Ladybird upstream
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $false
 
-          $root = Join-Path $env:RUNNER_TEMP "lb"
+          $source = Join-Path $env:BUILD_ROOT "ladybird"
 
-          if (Test-Path $root) {
-            Remove-Item $root -Recurse -Force
+          New-Item -ItemType Directory -Force -Path $source | Out-Null
+          Set-Location $source
+
+          git init
+          if ($LASTEXITCODE -ne 0) {
+            throw "git init failed."
           }
 
-          New-Item -ItemType Directory -Force -Path $root | Out-Null
-
-          & robocopy.exe $env:GITHUB_WORKSPACE $root /E /COPY:DAT /DCOPY:DAT /R:2 /W:1 /XD .git
-
-          if ($LASTEXITCODE -ge 8) {
-            throw "Robocopy failed: $LASTEXITCODE"
+          git remote add origin https://github.com/LadybirdBrowser/ladybird.git
+          if ($LASTEXITCODE -ne 0) {
+            throw "Adding upstream remote failed."
           }
 
-          $global:LASTEXITCODE = 0
+          $sha = $env:LADYBIRD_SHA
 
-          $tmp = Join-Path $root "tmp"
-          $binaryCache = Join-Path $root ".vcpkg-binary-cache"
-          $downloads = Join-Path $root "vcpkg-downloads"
+          if ($sha -notmatch '^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$') {
+            throw "Invalid upstream SHA: $sha"
+          }
 
-          New-Item -ItemType Directory -Force -Path $tmp,$binaryCache,$downloads | Out-Null
+          $fetched = $false
 
-          @(
-            "BUILD_ROOT=$root"
-            "TEMP=$tmp"
-            "TMP=$tmp"
-            "VCPKG_DEFAULT_BINARY_CACHE=$binaryCache"
-            "VCPKG_DOWNLOADS=$downloads"
-            "CARGO_HOME=$env:USERPROFILE\.cargo"
-          ) | Add-Content $env:GITHUB_ENV
+          for ($attempt = 1; $attempt -le 4; $attempt++) {
+            git -c protocol.version=2 fetch --depth=1 origin $sha
 
-          git config --global core.longpaths true
-          git config --global http.lowSpeedLimit 1000
-          git config --global http.lowSpeedTime 120
+            if ($LASTEXITCODE -eq 0) {
+              $fetched = $true
+              break
+            }
 
-          Write-Host "Build root: $root"
-          Write-Host "vcpkg binary cache: $binaryCache"
-          Write-Host "vcpkg downloads: $downloads"
+            Start-Sleep -Seconds (10 * $attempt)
+          }
 
+          if (!$fetched) {
+            throw "Unable to fetch selected upstream SHA."
+          }
+
+          git checkout --detach FETCH_HEAD
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Ladybird checkout failed."
+          }
+
+          git submodule update --init --recursive --depth 1
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Submodule update failed."
+          }
+
+          $actual = (git rev-parse HEAD).Trim()
+
+          if ($actual -ne $sha) {
+            throw "Upstream SHA mismatch. Expected $sha, got $actual"
+          }
+
+          Write-Host "Ladybird SHA: $actual"
+          Write-Host "Requested ref: $env:LADYBIRD_REQUESTED_REF"
       # -------------------------------------------------------
       # 2. Toolchains and Cargo cache
       # -------------------------------------------------------
