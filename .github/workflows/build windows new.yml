@@ -136,9 +136,11 @@ jobs:
             echo "- Previous successful SHA: \`${{ steps.previous-sha.outputs.previous_sha }}\`"
             echo "- Build required: \`${{ steps.decision.outputs.should_build }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
-jobs:
   build:
     name: Windows x64 x86-64-v3
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+
     runs-on: windows-2025
     timeout-minutes: 360
 
@@ -149,6 +151,10 @@ jobs:
       RUSTFLAGS: "-C target-cpu=x86-64-v3"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 1
       RUSTUP_TOOLCHAIN: stable
+
+      LADYBIRD_SHA: ${{ needs.check-upstream.outputs.sha }}
+      LADYBIRD_REQUESTED_REF: ${{ needs.check-upstream.outputs.ref }}
+      PREVIOUS_LADYBIRD_SHA: ${{ needs.check-upstream.outputs.previous_sha }}
 
     defaults:
       run:
