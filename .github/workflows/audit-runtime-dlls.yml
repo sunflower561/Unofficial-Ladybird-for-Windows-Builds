@@ -50,20 +50,21 @@ jobs:
           Write-Host "Audit directory: $report"
 
       # ============================================================
-      # 2. Download the actual successful build artifact
+      # 2. Download actual build artifact
       # ============================================================
 
       - name: Download Ladybird build artifact
+        id: artifact_download
         uses: actions/download-artifact@v4
         with:
-          name: Ladybird-Windows-x64-Packages
+          name: Ladybird-Windows-x64-v3-Packages
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           repository: ${{ github.repository }}
           path: ${{ runner.temp }}\ladybird-artifact
 
       # ============================================================
-      # 3. Extract package and automatically locate executable
+      # 3. Extract and locate executable
       # ============================================================
 
       - name: Extract and locate Ladybird executable
@@ -80,15 +81,15 @@ jobs:
             throw "Downloaded artifact directory is missing."
           }
 
-          $zip = Join-Path $artifact "Ladybird-Windows-x64.zip"
-          $installer = Join-Path $artifact "Ladybird-Windows-x64-Installer.exe"
+          $zip = Join-Path $artifact "Ladybird-Windows-x64-v3.zip"
+          $installer = Join-Path $artifact "Ladybird-Windows-x64-v3-Installer.exe"
 
           if (!(Test-Path $zip -PathType Leaf)) {
-            throw "Ladybird-Windows-x64.zip is missing from the downloaded artifact."
+            throw "Ladybird-Windows-x64-v3.zip is missing."
           }
 
           if (!(Test-Path $installer -PathType Leaf)) {
-            throw "Ladybird-Windows-x64-Installer.exe is missing from the downloaded artifact."
+            throw "Ladybird-Windows-x64-v3-Installer.exe is missing."
           }
 
           if (Test-Path $extract) {
@@ -99,7 +100,6 @@ jobs:
 
           Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
 
-          # Do not assume the CPack installation directory layout.
           $executables = @(
             Get-ChildItem $extract -Recurse -File |
               Where-Object {
@@ -109,6 +109,7 @@ jobs:
 
           if ($executables.Count -ne 1) {
             Write-Host "Executable candidates:"
+
             Get-ChildItem $extract -Recurse -File -Filter "*.exe" |
               Select-Object FullName, Length |
               Format-Table -AutoSize
@@ -119,7 +120,6 @@ jobs:
           $exe = $executables[0].FullName
           $bin = $executables[0].Directory.FullName
 
-          # Locate Qt platform plugin.
           $qtPlugins = @(
             Get-ChildItem $extract -Recurse -File -Filter "qwindows.dll"
           )
@@ -131,7 +131,6 @@ jobs:
           $platform = $qtPlugins[0].Directory.FullName
           $qtRoot = Split-Path $platform -Parent
 
-          # Persist detected paths.
           "LADYBIRD_AUDIT_ROOT=$extract" | Add-Content $env:GITHUB_ENV
           "LADYBIRD_AUDIT_BIN=$bin" | Add-Content $env:GITHUB_ENV
           "LADYBIRD_AUDIT_EXE=$exe" | Add-Content $env:GITHUB_ENV
@@ -149,7 +148,6 @@ jobs:
             "EXECUTABLE SIZE: $($executables[0].Length)"
           ) | Set-Content (Join-Path $report "PACKAGE-EXTRACTION.txt") -Encoding utf8
 
-          Write-Host ""
           Write-Host "PACKAGE EXTRACTION SUCCESSFUL"
           Write-Host "Executable: $exe"
           Write-Host "Binary directory: $bin"
@@ -381,6 +379,7 @@ jobs:
           $summary.Add("")
 
           $summary.Add("VC++ RUNTIME DEPENDENCIES")
+
           foreach ($item in $vcChains | Sort-Object) {
             $summary.Add("EXTERNAL RUNTIME: $item")
           }
@@ -494,7 +493,6 @@ jobs:
             throw "Ladybird executable is missing."
           }
 
-          # Find ICU DAT files.
           $icuDat = @(
             Get-ChildItem $root -Recurse -File -Filter "*.dat" |
               Where-Object {
@@ -503,7 +501,6 @@ jobs:
               }
           )
 
-          # Find ICU data DLL files.
           $icuDlls = @(
             Get-ChildItem $root -Recurse -File -Filter "icudt*.dll"
           )
@@ -517,7 +514,6 @@ jobs:
 
             "LADYBIRD_ICU_DATA=$icuPath" |
               Add-Content $env:GITHUB_ENV
-
           }
           elseif ($icuDlls.Count -gt 0) {
             $icuMode = "DLL"
@@ -526,7 +522,6 @@ jobs:
             throw "No ICU DAT or icudt*.dll found."
           }
 
-          # Detect Qt platform plugins.
           $platform = $env:LADYBIRD_QT_PLATFORM
           $qtRoot = $env:LADYBIRD_QT_ROOT
 
@@ -534,7 +529,6 @@ jobs:
             throw "Qt Windows platform plugin is missing."
           }
 
-          # Add runtime DLL directories to subsequent PATH.
           $dllDirs = @(
             Get-ChildItem $root -Recurse -File -Filter "*.dll" |
               Select-Object -ExpandProperty DirectoryName -Unique
@@ -624,7 +618,6 @@ jobs:
               throw "Browser executable missing: $exe"
             }
 
-            # Reproduce the upstream package smoke-test environment.
             $env:PATH = "$bin;$env:PATH"
 
             $env:QT_PLUGIN_PATH = $env:LADYBIRD_QT_ROOT
@@ -651,7 +644,6 @@ jobs:
             $lines.Add("Qt platform path: $env:QT_QPA_PLATFORM_PLUGIN_PATH")
             $lines.Add("")
 
-            # Start the browser.
             $p = Start-Process `
               -FilePath $exe `
               -WorkingDirectory $bin `
@@ -751,7 +743,6 @@ jobs:
             $lines.Add("Hub observed: $hubSeen")
             $lines.Add("RequestServer observed: $requestServerSeen")
 
-            # Collect startup output.
             $captured = @()
 
             if (Test-Path $stdout) {
@@ -791,7 +782,6 @@ jobs:
             $lines.Add("UI-to-Hub handshake: NOT DIRECTLY VERIFIED")
             $lines.Add("Hub-to-RequestServer handshake: NOT DIRECTLY VERIFIED")
 
-            # Query Windows crash events.
             $crash = [System.Collections.Generic.List[string]]::new()
 
             $crash.Add("WINDOWS APPLICATION CRASH EVENTS")
@@ -925,6 +915,7 @@ jobs:
         if: always()
         shell: pwsh
         env:
+          ARTIFACT_OUTCOME: ${{ steps.artifact_download.outcome }}
           DEPENDENCY_OUTCOME: ${{ steps.dependency_audit.outcome }}
           STARTUP_OUTCOME: ${{ steps.startup_test.outcome }}
           STARTUP_STATUS: ${{ steps.startup_test.outputs.startup_status }}
@@ -935,7 +926,9 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           $failures = [System.Collections.Generic.List[string]]::new()
+          $notes = [System.Collections.Generic.List[string]]::new()
 
+          Write-Host "Artifact outcome: $env:ARTIFACT_OUTCOME"
           Write-Host "Dependency outcome: $env:DEPENDENCY_OUTCOME"
           Write-Host "Startup outcome: $env:STARTUP_OUTCOME"
           Write-Host "Startup status: $env:STARTUP_STATUS"
@@ -943,35 +936,108 @@ jobs:
           Write-Host "IPC failure: $env:IPC_FAILURE"
           Write-Host "Static audit failed: $env:STATIC_AUDIT_FAILED"
 
-          if ($env:DEPENDENCY_OUTCOME -ne "success") {
-            $failures.Add("Static dependency audit did not succeed.")
+          if ($env:ARTIFACT_OUTCOME -ne "success") {
+            $failures.Add(
+              "Build artifact download failed. Runtime checks could not start."
+            )
           }
+          else {
+            if ($env:DEPENDENCY_OUTCOME -eq "failure") {
+              $failures.Add(
+                "Static dependency audit failed."
+              )
+            }
+            elseif ($env:DEPENDENCY_OUTCOME -eq "skipped") {
+              $failures.Add(
+                "Dependency audit was skipped. Check package extraction and dumpbin setup."
+              )
+            }
 
-          if ($env:STATIC_AUDIT_FAILED -eq "true") {
-            $failures.Add("Missing DLL dependencies or dumpbin errors.")
-          }
+            if ($env:STATIC_AUDIT_FAILED -eq "true") {
+              $failures.Add(
+                "Missing DLL dependencies or dumpbin errors were detected."
+              )
+            }
 
-          if ($env:STARTUP_OUTCOME -ne "success") {
-            $failures.Add("Startup test did not succeed.")
-          }
+            if ($env:DEPENDENCY_OUTCOME -eq "success") {
+              if ($env:STARTUP_OUTCOME -eq "failure") {
+                $failures.Add(
+                  "Startup or IPC diagnostic failed."
+                )
+              }
+              elseif ($env:STARTUP_OUTCOME -eq "skipped") {
+                $failures.Add(
+                  "Startup test was skipped. Check runtime environment preparation."
+                )
+              }
 
-          if ($env:STARTUP_STATUS -ne "SURVIVED_30_SECONDS") {
-            $failures.Add("Ladybird did not survive the startup test.")
-          }
+              if (
+                $env:STARTUP_OUTCOME -in @("success", "failure") -and
+                $env:STARTUP_STATUS -ne "SURVIVED_30_SECONDS"
+              ) {
+                $failures.Add(
+                  "Ladybird did not survive the 30-second startup test. Status: $env:STARTUP_STATUS"
+                )
+              }
 
-          if ($env:IPC_FAILURE -eq "true") {
-            $failures.Add("IPC failure detected.")
-          }
+              if (
+                $env:STARTUP_OUTCOME -in @("success", "failure") -and
+                $env:IPC_FAILURE -eq "true"
+              ) {
+                $failures.Add(
+                  "IPC failure detected in Ladybird startup output."
+                )
+              }
 
-          if ($env:ROOT_EXITED -eq "true") {
-            $failures.Add("Ladybird root process exited.")
+              if (
+                $env:STARTUP_OUTCOME -in @("success", "failure") -and
+                $env:ROOT_EXITED -eq "true"
+              ) {
+                $failures.Add(
+                  "Ladybird root process exited during the startup test."
+                )
+              }
+            }
+            else {
+              $notes.Add(
+                "Startup test was not executed because dependency audit did not complete."
+              )
+            }
           }
 
           $report = Join-Path $env:RUNNER_TEMP "ladybird-runtime-audit"
 
+          New-Item -ItemType Directory -Force -Path $report | Out-Null
+
+          $result = [System.Collections.Generic.List[string]]::new()
+
+          $result.Add("LADYBIRD WINDOWS RUNTIME AUDIT RESULT")
+          $result.Add("=====================================")
+          $result.Add("Artifact outcome: $env:ARTIFACT_OUTCOME")
+          $result.Add("Dependency outcome: $env:DEPENDENCY_OUTCOME")
+          $result.Add("Startup outcome: $env:STARTUP_OUTCOME")
+          $result.Add("Startup status: $env:STARTUP_STATUS")
+          $result.Add("")
+
+          if ($notes.Count -gt 0) {
+            $result.Add("NOTES")
+
+            foreach ($note in $notes) {
+              $result.Add("- $note")
+            }
+
+            $result.Add("")
+          }
+
           if ($failures.Count -gt 0) {
-            $failures | Set-Content `
-              (Join-Path $report "FINAL-FAILURES.txt") `
+            $result.Add("AUDIT FAILED")
+
+            foreach ($failure in $failures) {
+              $result.Add("- $failure")
+            }
+
+            $result | Set-Content `
+              (Join-Path $report "FINAL-RESULT.txt") `
               -Encoding utf8
 
             Write-Host ""
@@ -984,8 +1050,13 @@ jobs:
             throw "Ladybird runtime audit failed."
           }
 
-          "AUDIT PASSED" |
-            Set-Content (Join-Path $report "FINAL-RESULT.txt") -Encoding utf8
+          $result.Add("AUDIT PASSED")
+          $result.Add("Ladybird survived the 30-second startup test.")
+          $result.Add("IPC handshake is not directly verified.")
+
+          $result | Set-Content `
+            (Join-Path $report "FINAL-RESULT.txt") `
+            -Encoding utf8
 
           Write-Host ""
           Write-Host "AUDIT PASSED."
